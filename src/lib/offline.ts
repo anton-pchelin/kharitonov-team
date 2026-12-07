@@ -30,8 +30,8 @@ export type Cache = { workouts: Workout[]; results: SetResult[]; comments: Comme
 export type ItemEdit = Pick<WorkoutItem, 'name' | 'exercise_id' | 'plan_text' | 'result_type' | 'planned_sets' | 'timer'>
 
 export type Op =
-  | { t: 'set'; row: SetResult }
-  | { t: 'unset'; item_id: string; set_no: number }
+  | { t: 'set'; row: SetResult; at?: string }
+  | { t: 'unset'; item_id: string; set_no: number; at?: string }
   | { t: 'comment'; row: Comment }
   | { t: 'workout'; row: Workout }
   | { t: 'item'; row: WorkoutItem & { workout_id: string } }
@@ -47,11 +47,34 @@ const empty = (): Cache => ({ workouts: [], results: [], comments: [], history: 
 const sameSet = (a: { item_id: string; set_no: number }, b: { item_id: string; set_no: number }) =>
   a.item_id === b.item_id && a.set_no === b.set_no
 
+function withCompletion(cache: Cache, workoutId: string | undefined, at = new Date().toISOString()): Cache {
+  if (!workoutId) return cache
+  const workout = cache.workouts.find((w) => w.id === workoutId)
+  if (!workout) return cache
+  const ids = new Set(workout.workout_items?.map((item) => item.id))
+  const completed_at = cache.results.some((r) => r.done && ids.has(r.item_id))
+    ? workout.completed_at ?? at : null
+  return workout.completed_at === completed_at ? cache : {
+    ...cache, workouts: cache.workouts.map((w) => w.id === workoutId ? { ...w, completed_at } : w),
+  }
+}
+
+const workoutFor = (cache: Cache, itemId: string) =>
+  cache.workouts.find((w) => w.workout_items?.some((i) => i.id === itemId))?.id
+
 /** Применить действие к данным в телефоне (и при вводе, и поверх свежих данных с сервера). */
 export function applyLocal(c: Cache, op: Op): Cache {
   switch (op.t) {
-    case 'set': return { ...c, results: [...c.results.filter((r) => !sameSet(r, op.row)), op.row] }
-    case 'unset': return { ...c, results: c.results.filter((r) => !sameSet(r, op)) }
+    case 'set': {
+      const wasDone = c.results.some((r) => r.done && sameSet(r, op.row))
+      const next = { ...c, results: [...c.results.filter((r) => !sameSet(r, op.row)), op.row] }
+      return wasDone === op.row.done ? next : withCompletion(next, workoutFor(c, op.row.item_id), op.at)
+    }
+    case 'unset': {
+      const wasDone = c.results.some((r) => r.done && sameSet(r, op))
+      const next = { ...c, results: c.results.filter((r) => !sameSet(r, op)) }
+      return wasDone ? withCompletion(next, workoutFor(c, op.item_id), op.at) : next
+    }
     case 'comment': return c.comments.some((x) => x.id === op.row.id) ? c : { ...c, comments: [...c.comments, op.row] }
     case 'workout': return c.workouts.some((w) => w.id === op.row.id) ? c : { ...c, workouts: [...c.workouts, op.row] }
     case 'item': return {
@@ -77,7 +100,7 @@ export function applyLocal(c: Cache, op: Op): Cache {
           : w),
       }
     }
-    case 'complete': return { ...c, workouts: c.workouts.map((w) => (w.id === op.id ? { ...w, completed_at: w.completed_at ?? op.at } : w)) }
+    case 'complete': return c  // совместимость с очередью старой версии, новых ручных отметок нет
     case 'record': return { ...c, records: [...(c.records ?? []), op.row] }
     case 'video': return c.comments.some((x) => x.id === op.row.id) ? c : { ...c, comments: [...c.comments, { ...op.row, video_path: 'local:' + op.row.id }] }
     case 'delete_workout': {
@@ -89,12 +112,12 @@ export function applyLocal(c: Cache, op: Op): Cache {
         comments: c.comments.filter((x) => x.workout_id !== op.id),
       }
     }
-    case 'delete_item': return {
+    case 'delete_item': return withCompletion({
       ...c,
       workouts: c.workouts.map((w) => (w.id === op.workout_id ? { ...w, workout_items: w.workout_items?.filter((i) => i.id !== op.id) } : w)),
       results: c.results.filter((r) => r.item_id !== op.id),
       comments: c.comments.map((c) => c.item_id === op.id ? { ...c, item_id: null } : c),
-    }
+    }, op.workout_id)
   }
 }
 
@@ -116,7 +139,7 @@ async function send(op: Op, userId: string): Promise<{ error: { code?: string; m
       return { error: error ?? (data ? null : { code: 'PGRST116', message: 'Задание уже удалено или недоступно' }) }
     }
     case 'reorder_items': return supabase.rpc('reorder_own_workout_items', { p_workout: op.workout_id, p_items: op.item_ids })
-    case 'complete': return supabase.rpc('complete_workout', { p_id: op.id, p_at: op.at })
+    case 'complete': return { error: null }  // устаревшие ручные отметки не переотправляем
     case 'record': return supabase.from('records').upsert(op.row, { onConflict: 'id', ignoreDuplicates: true })
     case 'delete_workout': return supabase.from('workouts').delete().eq('id', op.id).eq('self', true)
     case 'delete_item': return supabase.from('workout_items').delete().eq('id', op.id).eq('self', true)

@@ -45,7 +45,7 @@ export function Feed({ me }: { me: { id: string; name: string } }) {
       })
       if (version !== request.current) return
       const daysToday = today()
-      const withResults = new Set(res.map((r) => r.item_id))
+      const withResults = new Set(res.filter((r) => r.done).map((r) => r.item_id))
       const byWorkout = new Map<string, Comment[]>()
       for (const c of comments) {
         const group = byWorkout.get(c.workout_id)

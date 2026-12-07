@@ -83,6 +83,32 @@ describe('без интернета', async () => {
   const { parseNum, parseTime, fmtTime } = await import('./lib/format')
   const base = { workouts: [{ id: 'w', athlete_id: 'a', date: '2026-11-09', title: '', prescription: '', published: true, self: false, completed_at: null, workout_items: [] }], results: [], comments: [], history: [], syncedAt: null }
 
+  it('тренировка выполнена с первой галочки и снимается с последней', () => {
+    const item = (id: string, workout_id: string) => ({
+      id, workout_id, position: 0, exercise_id: null, name: id, plan_text: '', video_url: null,
+      result_type: 'check' as const, planned_sets: 1, superset: null, block_note: '', self: true,
+    })
+    const a = item('a', 'w'), b = item('b', 'w'), other = item('c', 'other')
+    let c = { ...base, workouts: [
+      { ...base.workouts[0], workout_items: [a, b] },
+      { ...base.workouts[0], id: 'other', workout_items: [other] },
+    ] } as Parameters<typeof applyLocal>[0]
+    const at = '2026-11-09T12:00:00Z'
+    const set = (item_id: string, done: boolean) => { c = applyLocal(c, { t: 'set', at, row: { item_id, set_no: 1, reps: 6, done } }) }
+    set(a.id, false)
+    expect(c.workouts[0].completed_at).toBeNull()
+    set(a.id, true)
+    expect(c.workouts.map((w) => w.completed_at)).toEqual([at, null])
+    set(b.id, true)
+    set(a.id, false)
+    expect(c.workouts[0].completed_at).toBe(at)
+    c = applyLocal(c, { t: 'unset', item_id: b.id, set_no: 1, at })
+    expect(c.workouts[0].completed_at).toBeNull()
+    set(b.id, true)
+    c = applyLocal(c, { t: 'delete_item', id: b.id, workout_id: 'w' })
+    expect(c.workouts[0].completed_at).toBeNull()
+    expect(c.results.find((r) => r.item_id === a.id)?.reps).toBe(6)
+  })
   it('повторный ввод подхода заменяет, а не дублирует', () => {
     let c = applyLocal(base, { t: 'set', row: { item_id: 'i', set_no: 1, weight: 40, done: false } })
     c = applyLocal(c, { t: 'set', row: { item_id: 'i', set_no: 1, weight: 45, done: true } })
@@ -95,7 +121,7 @@ describe('без интернета', async () => {
     c = applyLocal(c, { t: 'item', row: item })  // повтор из очереди не дублирует
     c = applyLocal(c, { t: 'complete', id: 'w', at: '2026-11-09T10:00:00Z' })
     expect(c.workouts[0].workout_items).toHaveLength(1)
-    expect(c.workouts[0].completed_at).toBe('2026-11-09T10:00:00Z')
+    expect(c.workouts[0].completed_at).toBeNull()
   })
   it('удаление своей тренировки и своего задания убирает и подходы', () => {
     const item = { id: 'x', workout_id: 'w', position: 1000, exercise_id: null, name: 'Бицепс', plan_text: '', video_url: null, result_type: 'weight_reps' as const, planned_sets: 3, superset: null, block_note: '', self: true }

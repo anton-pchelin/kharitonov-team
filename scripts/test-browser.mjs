@@ -721,3 +721,57 @@ test('подсказка веса и повторов берёт лучший 1�
     } finally { await page.close() }
   } finally { await browser.close() }
 })
+
+test('тренировка отмечается по подходам без отдельной кнопки, в том числе офлайн', { timeout: 45_000 }, async () => {
+  const browser = await chromium.launch()
+  try {
+    const date = new Date().toLocaleDateString('sv-SE')
+    const lift = { id: 'auto-done-lift', position: 0, exercise_id: null, name: 'Подтягивания', result_type: 'reps', planned_sets: 2,
+      plan_text: '', video_url: null, superset: null, block_note: '', self: true }
+    const saved = new Map()
+    const page = await visit(browser, '#/today/' + date, (endpoint, url, req) => {
+      if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+      if (endpoint === 'workouts') return { json: [{
+        ...workout('Подходы с отметкой', coach), self: true, date, workout_items: [lift],
+        completed_at: [...saved.values()].some((r) => r.done) ? new Date().toISOString() : null,
+      }] }
+      if (endpoint === 'set_results') {
+        if (req.method() === 'POST') {
+          const row = req.postDataJSON()
+          saved.set(row.set_no, { ...row, workout_items: { name: lift.name, exercise_id: null, workouts: { date } } })
+          return { status: 201 }
+        }
+        return { json: [...saved.values()] }
+      }
+    }, true)
+    try {
+      const currentDay = page.locator('.week-strip [aria-current=date]')
+      const note = page.getByText(/^Тренировка выполнена/)
+      const toggle = (n) => page.getByRole('button', { name: 'Подход ' + n + ' выполнен', exact: true })
+      await toggle(1).waitFor()
+      await page.getByText('✓ отправлено', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Завершить тренировку' }).count(), 0)
+      await page.context().setOffline(true)
+      await page.getByRole('textbox', { name: 'повт, подход 1' }).fill('8')
+      await page.getByRole('textbox', { name: 'повт, подход 1' }).press('Enter')
+      assert.equal(await note.count(), 0)
+      await toggle(1).click()
+      await note.waitFor()
+      assert.match(await currentDay.getAttribute('aria-label'), /тренировка выполнена/)
+      await toggle(2).click()
+      await toggle(1).click()
+      assert.equal(await note.count(), 1)
+      await toggle(2).click()
+      await note.waitFor({ state: 'hidden' })
+      assert.match(await currentDay.getAttribute('aria-label'), /есть тренировка/)
+      await toggle(1).click()
+      await note.waitFor()
+      await page.context().setOffline(false)
+      await page.getByText('✓ отправлено', { exact: true }).waitFor()
+      assert.equal(saved.get(1)?.done, true)
+      assert.equal(saved.get(1)?.reps, 8)
+      await page.reload()
+      await note.waitFor()
+    } finally { await page.close() }
+  } finally { await browser.close() }
+})

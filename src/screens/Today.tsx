@@ -88,7 +88,7 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
             gym={{ bar: profile.bar ?? 20, plates: profile.plates ?? [25, 20, 15, 10, 5, 2.5, 1.25] }}
             extra={(item) => item.timer?.kind && editable && <button className="btn small" onClick={() => setTimer(item)}>▶ Таймер</button>}
             onMax={(item, weight) => store.do({ t: 'record', row: { id: crypto.randomUUID(), athlete_id: profile.id, exercise_id: item.exercise_id, name: item.name, weight, reps: 1 } })}
-            onSet={(row) => store.do({ t: 'set', row })}
+            onSet={(row) => store.do({ t: 'set', row, at: new Date().toISOString() })}
             onEdit={(item) => setEditId(item.id)}
             onReorder={(item_ids) => store.do({ t: 'reorder_items', workout_id: w.id, item_ids })}
             itemEditor={(item) => item.id === editId && <OwnItemEditor key={item.id} item={item}
@@ -105,7 +105,7 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
                 store.do({ t: 'delete_item', id: item.id, workout_id: w.id })
               }
             }}
-            onUnset={(item_id, set_no) => store.do({ t: 'unset', item_id, set_no })}
+            onUnset={(item_id, set_no) => store.do({ t: 'unset', item_id, set_no, at: new Date().toISOString() })}
             onVideo={async (item_id, text, file) => {
               const blob = await prepareVideo(file)
               const id = crypto.randomUUID()
@@ -118,7 +118,7 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
             })} />
           {editable && <AddOwnItem workout={w} exercises={exercises} source={profile.role} onCatalog={rememberExercise}
             onAdd={(row) => store.do({ t: 'item', row })} />}
-          {editable && <Finish workout={w} results={data.results} onDone={() => store.do({ t: 'complete', id: w.id, at: new Date().toISOString() })} />}
+          {w.completed_at && <Completion workout={w} results={data.results} />}
         </div>
       ))}
 
@@ -143,12 +143,13 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
   )
 }
 
-function Finish({ workout, results, onDone }: { workout: Workout; results: Parameters<typeof progress>[1]; onDone: () => void }) {
-  const p = progress(workout.workout_items ?? [], results.filter((r) => workout.workout_items?.some((i) => i.id === r.item_id)))
-  if (!workout.completed_at) return <button className="btn" onClick={onDone}>Завершить тренировку</button>
+function Completion({ workout, results }: { workout: Workout; results: Parameters<typeof progress>[1] }) {
+  const items = workout.workout_items ?? []
+  const ids = new Set(items.map((i) => i.id))
+  const p = progress(items, results.filter((r) => r.done && ids.has(r.item_id)))
   return (
     <p className="note">
-      Тренировка завершена: сделано {p.done} из {p.total}{p.tonnage > 0 && `, поднято ${fmtNum(Math.round(p.tonnage))} кг`}.
+      Тренировка выполнена{p.done > 0 && `: отмечено ${p.done} из ${p.total}`}{p.tonnage > 0 && `, поднято ${fmtNum(Math.round(p.tonnage))} кг`}.
     </p>
   )
 }
