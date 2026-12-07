@@ -668,3 +668,56 @@ test('установленная версия предлагает обновл�
     await Promise.all(browsers.map((browser) => browser.close()))
   }
 })
+
+test('подсказка веса и повторов берёт лучший 1ПМ из всей истории упражнения', { timeout: 45_000 }, async () => {
+  const browser = await chromium.launch()
+  try {
+    const day = (offset) => {
+      const d = new Date()
+      d.setDate(d.getDate() + offset)
+      return d.toLocaleDateString('sv-SE')
+    }
+    const date = day(0)
+    const lift = { id: 'lift', position: 0, exercise_id: 'lift-catalog', name: 'Жим', result_type: 'weight_reps', planned_sets: 3,
+      plan_text: '', video_url: null, superset: null, block_note: '', self: true }
+    const set = (id, set_no, weight, reps, date, other = false) => ({
+      item_id: id, set_no, weight, reps, done: true,
+      workout_items: { name: other ? 'Другое упражнение' : lift.name, exercise_id: other ? 'other' : lift.exercise_id, workouts: { date } },
+    })
+    let lastPageRead = false
+    const saved = new Map()
+    const firstPage = [set('last', 2, 90, 3, day(-1)), set('single', 1, 110, 1, day(-2)),
+      ...Array.from({ length: 498 }, (_, i) => set('other-' + i, 1, 250, 5, day(-3), true))]
+    const page = await visit(browser, '#/today/' + date, (endpoint, url, req) => {
+      if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+      if (endpoint === 'workouts') return { json: [{ ...workout('Силовая', coach), self: true, date, workout_items: [lift] }] }
+      if (endpoint === 'set_results') {
+        if (req.method() === 'POST') {
+          const r = req.postDataJSON()
+          saved.set(r.set_no, set(r.item_id, r.set_no, r.weight, r.reps, date))
+          return { status: 201 }
+        }
+        if (url.searchParams.get('offset') === '500') {
+          lastPageRead = true
+          return { json: [set('strongest', 1, 100, 5, day(-10)), ...saved.values()] }
+        }
+        return { json: firstPage }
+      }
+    }, true)
+    try {
+      const reps = (n) => page.getByRole('textbox', { name: 'повт, подход ' + n, exact: true })
+      const weight = (n) => page.getByRole('textbox', { name: 'кг, подход ' + n, exact: true })
+      await reps(2).fill('8')
+      await page.waitForFunction(() => document.querySelector('[aria-label="кг, подход 2"]')?.placeholder === '≈ 92,5')
+      assert.equal(lastPageRead, true)
+      await weight(3).fill('90')
+      assert.equal(await reps(3).getAttribute('placeholder'), '≈ 9')
+      await weight(3).fill('120')
+      assert.equal(await reps(3).getAttribute('placeholder'), 'повт')
+      const posted = page.waitForRequest((req) => req.url().includes('/set_results') && req.method() === 'POST' &&
+        req.postDataJSON().set_no === 2 && req.postDataJSON().weight === 92.5)
+      await page.getByRole('button', { name: 'Подход 2 выполнен', exact: true }).click()
+      assert.equal((await posted).postDataJSON().reps, 8)
+    } finally { await page.close() }
+  } finally { await browser.close() }
+})

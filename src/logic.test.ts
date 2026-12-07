@@ -188,15 +188,21 @@ describe('в зале', async () => {
   })
 })
 
-it('подбор веса и повторов под прошлый подход', async () => {
-  const { matchSet } = await import('./lib/progress')
-  const prev = { weight: 100, reps: 5 }  // 1ПМ ≈ 116,7
-  expect(matchSet(prev, { reps: 5 })).toEqual({ weight: 100 })
-  expect(matchSet(prev, { reps: 8 })).toEqual({ weight: 92.5 })
-  expect(matchSet(prev, { reps: 1 })).toEqual({ weight: 117.5 })
-  expect(matchSet(prev, { weight: 90 })).toEqual({ reps: 9 })
-  expect(matchSet(prev, { weight: 90, reps: 3 })).toEqual({})
-  expect(matchSet({ weight: null, reps: 10 }, { reps: 5 })).toEqual({})
+it('подбирает вес и повторы от лучшего 1ПМ, не от последнего или самого тяжёлого подхода', async () => {
+  const { bestSetMax, matchSet } = await import('./lib/progress')
+  const max = bestSetMax([
+    { weight: 110, reps: 1 }, { weight: 100, reps: 5 }, { weight: 95, reps: 3 },
+    { weight: 300, reps: null }, { weight: -80, reps: 5 }, { weight: 500, reps: 0 },
+  ])
+  expect(max).toBeCloseTo(116.6667, 3)
+  expect(matchSet(max, { reps: 5 })).toEqual({ weight: 100 })
+  expect(matchSet(max, { reps: 8 })).toEqual({ weight: 92.5 })
+  expect(matchSet(max, { reps: 1 })).toEqual({ weight: 115 })
+  expect(matchSet(max, { weight: 90 })).toEqual({ reps: 9 })
+  expect(matchSet(max, { weight: 117.5 })).toEqual({})
+  expect(matchSet(max, { weight: 90, reps: 3 })).toEqual({})
+  expect(matchSet(max, { reps: 1.5 })).toEqual({})
+  expect(matchSet(bestSetMax([{ weight: null, reps: 10 }]), { reps: 5 })).toEqual({})
 })
 
 describe('доступ по оплате', async () => {

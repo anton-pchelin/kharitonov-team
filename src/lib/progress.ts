@@ -97,14 +97,32 @@ export function maxFor(item: { exercise_id: string | null; name: string }, histo
 /** Вес от % максимума, округление до 2,5 кг. */
 export const pctWeight = (pct: number, max: number) => Math.round((max * pct) / 100 / 2.5) * 2.5
 
-/**
- * Подбор под прошлый подход: введены повторы — вес той же трудности (и наоборот), по Эпли.
- * Вес округляется до 2,5 кг. Это «удержать форму»; чтобы расти — брать чуть больше.
- */
-export function matchSet(prev: { weight?: number | null; reps?: number | null }, typed: { weight?: number | null; reps?: number | null }): { weight?: number; reps?: number } {
-  if (!prev.weight || !prev.reps) return {}
-  const max = epley(prev.weight, prev.reps)
-  if (typed.reps && !typed.weight) return { weight: Math.round((typed.reps > 1 ? max / (1 + typed.reps / 30) : max) / 2.5) * 2.5 }
-  if (typed.weight && !typed.reps) return { reps: Math.max(1, Math.round(30 * (max / typed.weight - 1))) }
+type WeightReps = { weight?: number | null; reps?: number | null }
+
+/** Сравниваем целые фактические подходы, а не вес или номер подхода сами по себе. */
+export function bestSetMax(sets: readonly WeightReps[]): number | null {
+  let best = 0
+  for (const { weight, reps } of sets) {
+    if (typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0 ||
+        typeof reps !== 'number' || !Number.isInteger(reps) || reps <= 0) continue
+    const max = epley(weight, reps)
+    if (Number.isFinite(max)) best = Math.max(best, max)
+  }
+  return best || null
+}
+
+/** Из лучшего расчётного 1ПМ обратно в вес или повторы по той же формуле Эпли. */
+export function matchSet(max: number | null, { weight, reps }: WeightReps): { weight?: number; reps?: number } {
+  if (max == null || !Number.isFinite(max) || max <= 0) return {}
+  if (weight == null && typeof reps === 'number' && Number.isInteger(reps) && reps > 0) {
+    const raw = reps === 1 ? max : max / (1 + reps / 30)
+    const rounded = Math.round(raw / 2.5) * 2.5
+    const load = rounded > max ? Math.floor(max / 2.5) * 2.5 : rounded
+    return load > 0 ? { weight: load } : {}
+  }
+  if (reps == null && typeof weight === 'number' && Number.isFinite(weight) && weight > 0 && weight <= max) {
+    const predicted = Math.max(1, Math.round(30 * (max / weight - 1)))
+    return Number.isFinite(predicted) ? { reps: predicted } : {}
+  }
   return {}
 }

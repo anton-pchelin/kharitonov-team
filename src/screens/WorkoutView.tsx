@@ -9,7 +9,7 @@ import { Video } from '../lib/video'
 import { fmtNum, fmtTime, parseNum, parseTime } from '../lib/format'
 import { MAX_RESULT_ROWS, complexPerRound, complexRounds, complexTimerRounds, isComplex, itemLabels, resultLabel, type ResultType, type Workout, type WorkoutItem } from '../lib/workout'
 import { previousSets, type Comment, type PastSet, type SetResult } from '../lib/offline'
-import { exerciseKey, isRecordSet, matchSet, maxFor, pctWeight, type MaxRecord } from '../lib/progress'
+import { bestSetMax, exerciseKey, isRecordSet, matchSet, maxFor, pctWeight, type MaxRecord } from '../lib/progress'
 import { platesFor } from '../lib/plates'
 import { cardioLines, hrOk } from '../lib/cardio'
 
@@ -133,6 +133,9 @@ function ItemView(p: ViewProps & { item: WorkoutItem; label: string; note: strin
   const mine = p.results.filter((r) => r.item_id === item.id)
   const prev = previousSets(p.history, item, p.workout.date)
   const earlier = p.history.filter((h) => h.date < p.workout.date && exerciseKey(h) === exerciseKey(item))
+  const sameExercise = new Set((p.workout.workout_items ?? [])
+    .filter((i) => i.result_type === 'weight_reps' && exerciseKey(i) === exerciseKey(item)).map((i) => i.id))
+  const currentSets = p.results.filter((r) => sameExercise.has(r.item_id))
   const [visibleRows, setVisibleRows] = useState(0)
   const complex = isComplex(item)
   const perRound = complex && complexPerRound(item.result_type)
@@ -170,6 +173,8 @@ function ItemView(p: ViewProps & { item: WorkoutItem; label: string; note: strin
       </div>
       {item.result_type !== 'check' && Array.from({ length: rows }, (_, k) => k + 1).map((n) => (
         <SetRow key={n} n={n} perRound={perRound} type={item.result_type} value={mine.find((r) => r.set_no === n)} hint={prev.find((r) => r.set_no === n)}
+          bestMax={item.result_type === 'weight_reps' && !complex
+            ? bestSetMax([...earlier, ...currentSets.filter((r) => r.item_id !== item.id || r.set_no !== n)]) : null}
           record={isRecordSet(mine.find((r) => r.set_no === n)?.weight, mine.find((r) => r.set_no === n)?.reps, earlier)}
           gym={p.gym} pctKg={item.pct != null && p.maxes ? (() => { const m = maxFor(item, p.history, p.maxes); return m ? pctWeight(item.pct, m) : null })() : null}
           editable={p.editable} onPut={(patch) => put(n, patch)} />
@@ -204,8 +209,8 @@ function PctHint(p: ViewProps & { item: WorkoutItem }) {
   )
 }
 
-function SetRow({ n, perRound, type, value, hint, record, editable, onPut, gym, pctKg }: {
-  n: number; perRound: boolean; type: ResultType; value?: SetResult; hint?: SetResult; record: boolean; editable: boolean; onPut: (p: Partial<SetResult>) => void
+function SetRow({ n, perRound, type, value, hint, bestMax, record, editable, onPut, gym, pctKg }: {
+  n: number; perRound: boolean; type: ResultType; value?: SetResult; hint?: SetResult; bestMax: number | null; record: boolean; editable: boolean; onPut: (p: Partial<SetResult>) => void
   gym?: { bar: number; plates: number[] }; pctKg?: number | null
 }) {
   const fields = FIELDS[type]
@@ -215,9 +220,10 @@ function SetRow({ n, perRound, type, value, hint, record, editable, onPut, gym, 
   const text = (f: Field) => draft[f] ?? show(f, value?.[f])
   // ерунда в кардио (0 метров, пульс 300) — подсветить; сохранять не мешаем
   const bad = (f: Field) => type === 'cardio' && value?.[f] != null && (f === 'hr' ? !hrOk(value.hr) : Number(value[f]) <= 0)
-  // ввёл повторы — в поле веса серым вес той же трудности, что в прошлый раз (и наоборот)
-  const typed = (f: 'weight' | 'reps') => (draft[f] !== undefined ? parseNum(draft[f]!) : value?.[f]) ?? null
-  const match: Partial<Record<Field, number>> = type === 'weight_reps' && hint ? matchSet(hint, { weight: typed('weight'), reps: typed('reps') }) : {}
+  const typed = (f: 'weight' | 'reps') => (draft[f] !== undefined ? parse(f, draft[f]!) : value?.[f]) ?? null
+  const matching = type === 'weight_reps' && (typed('weight') != null || typed('reps') != null)
+  const match: Partial<Record<Field, number>> = matching ? matchSet(bestMax, { weight: typed('weight'), reps: typed('reps') }) : {}
+  const previous = (f: Field) => matching ? null : hint?.[f]
   const commit = (f: Field) => {
     if (draft[f] === undefined) return
     const v = parse(f, draft[f]!)
@@ -234,18 +240,18 @@ function SetRow({ n, perRound, type, value, hint, record, editable, onPut, gym, 
         <span key={f} className="set-field">
           {i > 0 && type !== 'cardio' && <span className="muted">×</span>}
           <input inputMode={f === 'reps' || f === 'rounds' || f === 'hr' ? 'numeric' : 'decimal'} className={bad(f) ? 'bad' : undefined} disabled={!editable} aria-label={`${UNIT[f]}, ${rowLabel}`}
-            placeholder={(match[f] != null ? '≈ ' + show(f, match[f]) : show(f, hint?.[f])) || (f === 'weight' ? '' : UNIT[f])} value={text(f)}
+            placeholder={(match[f] != null ? '≈ ' + show(f, match[f]) : show(f, previous(f))) || (f === 'weight' ? '' : UNIT[f])} value={text(f)}
             onChange={(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))}
             onBlur={() => commit(f)} onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()} />
           {f === 'weight' && <span className="muted">кг</span>}
           {f === 'weight' && gym && <button type="button" className="plate-btn" aria-label="Какие блины повесить" onClick={() => setCalc(!calc)}>🏋</button>}
         </span>
       ))}
-      {calc && gym && <Plates weight={parseNum(draft.weight ?? '') ?? value?.weight ?? match.weight ?? hint?.weight ?? pctKg ?? null} gym={gym} />}
+      {calc && gym && <Plates weight={parseNum(draft.weight ?? '') ?? value?.weight ?? match.weight ?? previous('weight') ?? pctKg ?? null} gym={gym} />}
       <button className={'round-check' + (value?.done ? ' on' : '')} disabled={!editable} aria-label={`${perRound ? 'Раунд' : 'Подход'} ${n} выполнен`}
         onClick={() => {
           // ✓ на пустом подходе берёт подсказку «прошлый раз»
-          const filled = Object.fromEntries(fields.map((f) => [f, draft[f] !== undefined ? parse(f, draft[f]!) : value?.[f] ?? match[f] ?? hint?.[f] ?? null]))
+          const filled = Object.fromEntries(fields.map((f) => [f, draft[f] !== undefined ? parse(f, draft[f]!) : value?.[f] ?? match[f] ?? previous(f) ?? null]))
           onPut({ ...filled, done: !value?.done })
           setDraft({})
         }}>✓</button>

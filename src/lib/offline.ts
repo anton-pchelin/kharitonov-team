@@ -199,15 +199,31 @@ export class OfflineStore {
     }
   }
 
+  /** Получаем все страницы годовой истории, иначе сервер обрезает длинный список. */
+  private async loadSetHistory() {
+    type Row = SetResult & { workout_items: { name: string; exercise_id: string | null; workouts: { date: string } } }
+    const rows: Row[] = []
+    const from = addDays(today(), -365)
+    const size = 500
+    for (let offset = 0; ; offset += size) {
+      const { data, error } = await supabase.from('set_results')
+        .select('item_id, set_no, weight, reps, time_sec, meters, calories, rounds, hr, done, workout_items!inner(name, exercise_id, workouts!inner(date))')
+        .eq('athlete_id', this.userId).gte('workout_items.workouts.date', from)
+        .order('item_id').order('set_no').range(offset, offset + size - 1)
+      if (error) return { rows, error }
+      const page = data as unknown as Row[]
+      rows.push(...page)
+      if (page.length < size) return { rows, error: null }
+    }
+  }
+
   /** Свежие данные с сервера + поверх них ещё не отправленное. */
   private async refresh() {
     const from = addDays(today(), -7)
     const to = addDays(today(), 14)
     const [w, r, rec] = await Promise.all([
       supabase.from('workouts').select('*, workout_items(*)').eq('athlete_id', this.userId).gte('date', from).lte('date', to),
-      supabase.from('set_results')
-        .select('item_id, set_no, weight, reps, time_sec, meters, calories, rounds, hr, done, workout_items!inner(name, exercise_id, workouts!inner(date))')
-        .eq('athlete_id', this.userId).gte('workout_items.workouts.date', addDays(today(), -365)),
+      this.loadSetHistory(),
       supabase.from('records').select('exercise_id, name, weight, reps').eq('athlete_id', this.userId),
     ])
     if (w.error || r.error || rec.error) return
@@ -215,8 +231,7 @@ export class OfflineStore {
     const ids = workouts.map((x) => x.id)
     const c = ids.length ? await supabase.from('comments').select('*').in('workout_id', ids).order('created_at') : { data: [], error: null }
     if (c.error) return
-    type Row = SetResult & { workout_items: { name: string; exercise_id: string | null; workouts: { date: string } } }
-    const rows = r.data as unknown as Row[]
+    const rows = r.rows
     const itemIds = new Set(workouts.flatMap((x) => (x.workout_items ?? []).map((i) => i.id)))
     let cache: Cache = {
       workouts,
