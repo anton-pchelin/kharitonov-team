@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { supabase } from '../supabase'
 import { LineChart } from '../lib/LineChart'
 import { compressImage } from '../lib/photo'
-import { exerciseKey, fieldSeries, records, weeklyStats, weightSeries } from '../lib/progress'
+import { exerciseKey, fieldSeries, hasSetResult, loadProgressPages, records, weeklyStats, weightSeries } from '../lib/progress'
+import { LoadError } from '../lib/diagnostics'
 import { fmtNum, fmtTime, parseNum } from '../lib/format'
 import { addDays, fmtShort, mondayOf, today } from '../lib/dates'
-import type { PastSet } from '../lib/offline'
+import type { PastSet, SetResult } from '../lib/offline'
 import { isComplex } from '../lib/workout'
 import { paceSeries } from '../lib/cardio'
 
@@ -19,26 +20,41 @@ const KINDS = ['Вес', 'Рост', 'Талия', 'Грудь', 'Бёдра', '
 const POSES = { front: 'спереди', side: 'сбоку', back: 'сзади' }
 
 async function loadSets(athleteId: string): Promise<SetRow[]> {
-  const { data } = await supabase.from('set_results')
+  const rows = await loadProgressPages((from, to) => supabase.from('set_results')
     .select('item_id, set_no, weight, reps, time_sec, meters, calories, rounds, hr, done, workout_items!inner(name, exercise_id, result_type, workout_id, workouts!inner(date))')
-    .eq('athlete_id', athleteId)
-  type Row = PastSet & { workout_items: { name: string; exercise_id: string | null; result_type: string; workout_id: string; workouts: { date: string } } }
-  return ((data ?? []) as unknown as Row[]).map(({ workout_items: i, ...s }) => ({
+    .eq('athlete_id', athleteId).order('item_id').order('set_no').range(from, to))
+  type Row = SetResult & { workout_items: { name: string; exercise_id: string | null; result_type: string; workout_id: string; workouts: { date: string } } }
+  return (rows as unknown as Row[]).filter(hasSetResult).map(({ workout_items: i, ...s }) => ({
     ...s, weight: s.weight == null ? null : Number(s.weight), meters: s.meters == null ? null : Number(s.meters),
+    calories: s.calories == null ? null : Number(s.calories),
     name: i.name, exercise_id: i.exercise_id, result_type: i.result_type, workout_id: i.workout_id, date: i.workouts.date,
   }))
 }
 
 /** «Прогресс» атлета: графики по упражнениям, рекорды, замеры, фото, регулярность. Тренер видит то же. */
 export function Progress({ athleteId, title }: { athleteId: string; title?: string }) {
+  return <AthleteProgress key={athleteId} athleteId={athleteId} title={title} />
+}
+
+function AthleteProgress({ athleteId, title }: { athleteId: string; title?: string }) {
   const [tab, setTab] = useState<(typeof TABS)[number][0]>('ex')
   const [sets, setSets] = useState<SetRow[] | null>(null)
   const [lowerBetter, setLowerBetter] = useState<Record<string, boolean>>({})
+  const [error, setError] = useState<unknown>(null)
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    loadSets(athleteId).then(setSets)
-    supabase.from('exercises').select('id').eq('lower_is_better', true)
-      .then(({ data }) => setLowerBetter(Object.fromEntries((data ?? []).map((e) => [e.id, true]))))
-  }, [athleteId])
+    let active = true
+    Promise.all([
+      loadSets(athleteId),
+      loadProgressPages((from, to) => supabase.from('exercises').select('id').eq('lower_is_better', true).order('id').range(from, to)),
+    ]).then(([history, lower]) => {
+      if (!active) return
+      setLowerBetter(Object.fromEntries(lower.map((e) => [e.id, true])))
+      setSets(history)
+    }, (cause) => { if (active) setError(cause) })
+    return () => { active = false }
+  }, [athleteId, attempt])
+  const exercises = useMemo(() => sets?.filter((s) => !isComplex(s)), [sets])
 
   return (
     <>
@@ -46,9 +62,11 @@ export function Progress({ athleteId, title }: { athleteId: string; title?: stri
       <div className="chips">
         {TABS.map(([k, l]) => <button key={k} className={tab === k ? 'chip on' : 'chip'} onClick={() => setTab(k)}>{l}</button>)}
       </div>
-      {sets === null && <p className="muted">Загрузка…</p>}
-      {sets && tab === 'ex' && <ByExercise sets={sets.filter((s) => !isComplex(s))} lowerBetter={lowerBetter} />}
-      {sets && tab === 'rec' && <Records sets={sets.filter((s) => !isComplex(s))} lowerBetter={lowerBetter} athleteId={athleteId} />}
+      {sets === null && tab !== 'meas' && tab !== 'photo' && (error
+        ? <LoadError screen="Прогресс" cause={error} message="Не удалось загрузить результаты" onRetry={() => { setError(null); setAttempt((n) => n + 1) }} />
+        : <p className="muted">Загрузка…</p>)}
+      {exercises && tab === 'ex' && <ByExercise sets={exercises} lowerBetter={lowerBetter} />}
+      {exercises && tab === 'rec' && <Records sets={exercises} lowerBetter={lowerBetter} athleteId={athleteId} />}
       {tab === 'meas' && <Measurements athleteId={athleteId} />}
       {tab === 'photo' && <Photos athleteId={athleteId} />}
       {sets && tab === 'week' && <Weekly sets={sets} athleteId={athleteId} />}
@@ -67,43 +85,64 @@ function groups(sets: SetRow[]) {
   return [...m.entries()].sort((a, b) => b[1].sets.length - a[1].sets.length)
 }
 
+const METRICS = [
+  ['reps', 'Повторения', 'повт.'],
+  ['meters', 'Метры', 'м'],
+  ['rounds', 'Круги', 'кр.'],
+  ['calories', 'Калории', 'ккал'],
+] as const
+
+function ExerciseCharts({ sets, lower }: { sets: SetRow[]; lower: boolean }) {
+  const { best, e1rm } = weightSeries(sets)
+  const weight = [{ label: 'Лучший вес', points: best }, { label: 'Расчётный 1ПМ', points: e1rm, muted: true }]
+  const times = fieldSeries(sets.filter((s) => s.result_type !== 'cardio'), 'time_sec', lower)
+  const timeLabel = lower ? 'Лучшее время (меньше — лучше)' : 'Лучшее время'
+  const pace = paceSeries(sets.filter((s) => s.result_type === 'cardio'))
+  const timeFormat = (v: number) => fmtTime(Math.round(v))
+  return <>
+    {best.length > 0 && !e1rm.length && <small className="muted">Лучший вес, кг</small>}
+    {best.length > 0 && <LineChart unit="кг" format={fmtNum} series={weight.filter((s) => s.points.length)} />}
+    {times.length > 0 && <><small className="muted">{timeLabel}</small>
+      <LineChart unit="" format={timeFormat} series={[{ label: timeLabel, points: times }]} /></>}
+    {pace.points.length > 0 && <><small className="muted">{pace.label}</small>
+      <LineChart unit="/500" format={timeFormat} series={[pace]} /></>}
+    {METRICS.map(([field, label, unit]) => {
+      const points = fieldSeries(field === 'reps' ? sets.filter((s) => !s.weight) : sets, field)
+      return points.length > 0 && <div key={field}>
+        <small className="muted">{label}</small>
+        <LineChart unit={unit} format={fmtNum} series={[{ label, points }]} />
+      </div>
+    })}
+  </>
+}
+
+function formatSet(s: SetRow) {
+  return [
+    s.weight != null && `${fmtNum(s.weight)} кг`,
+    s.time_sec != null && fmtTime(s.time_sec),
+    ...METRICS.map(([field, , unit]) => s[field] != null && `${fmtNum(s[field])} ${unit}`),
+    s.hr != null && `пульс ${s.hr}`,
+  ].filter(Boolean).join(' × ') || '✓'
+}
+
 function ByExercise({ sets, lowerBetter }: { sets: SetRow[]; lowerBetter: Record<string, boolean> }) {
   const list = useMemo(() => groups(sets), [sets])
   const [key, setKey] = useState(list[0]?.[0] ?? '')
   const g = list.find(([k]) => k === key)?.[1]
   if (!list.length) return <p className="muted">Пока нет результатов — они появятся после первой тренировки.</p>
-  const withWeight = g?.sets.some((s) => s.weight)
-  const lower = !!lowerBetter[key]
-  const cardio = !!g?.sets.some((s) => s.result_type === 'cardio')  // кардио на графике — метры
   return (
     <>
       <select value={key} onChange={(e) => setKey(e.target.value)} aria-label="Упражнение">
         {list.map(([k, v]) => <option key={k} value={k}>{v.name} ({new Set(v.sets.map((s) => s.date)).size})</option>)}
       </select>
-      {g && withWeight && (() => {
-        const { best, e1rm } = weightSeries(g.sets)
-        return <LineChart unit="кг" format={fmtNum} series={[{ label: 'Лучший вес', points: best }, { label: 'Расчётный 1ПМ', points: e1rm, muted: true }]} />
-      })()}
-      {g && !withWeight && !cardio && g.sets.some((s) => s.time_sec != null) && (
-        <LineChart unit="" format={fmtTime} series={[{ label: lower ? 'Лучшее время (меньше — лучше)' : 'Лучшее время', points: fieldSeries(g.sets, 'time_sec', lower) }]} />
-      )}
-      {g && !withWeight && cardio && (() => {
-        const pace = paceSeries(g.sets)
-        return <><small className="muted">{pace.label}</small><LineChart unit="/500" format={(v) => fmtTime(Math.round(v))} series={[pace]} /></>
-      })()}
-      {g && !withWeight && cardio && <LineChart unit="м" format={fmtNum} series={[{ label: 'Метры', points: fieldSeries(g.sets, 'meters') }]} />}
-      {g && !withWeight && !cardio && !g.sets.some((s) => s.time_sec != null) && (
-        <LineChart unit="повт" series={[{ label: 'Повторения', points: fieldSeries(g.sets, g.sets.some((s) => s.reps != null) ? 'reps' : g.sets.some((s) => s.meters != null) ? 'meters' : 'rounds') }]} />
-      )}
+      {g && <ExerciseCharts key={key} sets={g.sets} lower={!!lowerBetter[key]} />}
       <table className="history">
         <thead><tr><th>Дата</th><th>Подходы</th></tr></thead>
         <tbody>
           {[...new Set(g?.sets.map((s) => s.date))].sort().reverse().map((d) => (
             <tr key={d}>
               <td>{fmtShort(d)}</td>
-              <td>{g!.sets.filter((s) => s.date === d).sort((a, b) => a.set_no - b.set_no).map((s) =>
-                [s.weight != null && `${fmtNum(s.weight)} кг`, s.reps != null && `${s.reps}`, s.time_sec != null && fmtTime(s.time_sec),
-                  s.meters != null && `${fmtNum(s.meters)} м`, s.rounds != null && `${s.rounds} кр.`, s.hr != null && `пульс ${s.hr}`].filter(Boolean).join(' × ') || '✓').join(', ')}</td>
+              <td>{g!.sets.filter((s) => s.date === d).sort((a, b) => a.set_no - b.set_no).map(formatSet).join(', ')}</td>
             </tr>
           ))}
         </tbody>
@@ -140,11 +179,14 @@ function Records({ sets, lowerBetter, athleteId }: { sets: SetRow[]; lowerBetter
       {groups(sets.filter((s) => s.result_type !== 'cardio')).map(([k, g]) => {
         const r = records(g.sets, lowerBetter[k])
         const parts = [
+          r.bestWeight != null && r.bestWeight !== r.byReps[0]?.weight && `лучший вес ${fmtNum(r.bestWeight)} кг`,
           ...r.byReps.map((b) => `${b.reps} повт: ${fmtNum(b.weight)} кг`),
           r.e1rm && `1ПМ ≈ ${fmtNum(r.e1rm)} кг`,
-          !r.byReps.length && r.maxReps != null && `макс. ${r.maxReps} повт`,
+          r.maxReps != null && `макс. ${r.maxReps} повт`,
           r.bestTime != null && `время ${fmtTime(r.bestTime)}`,
           r.bestMeters != null && `${fmtNum(r.bestMeters)} м`,
+          r.bestRounds != null && `${fmtNum(r.bestRounds)} кр.`,
+          r.bestCalories != null && `${fmtNum(r.bestCalories)} ккал`,
         ].filter(Boolean)
         return parts.length ? <div key={k} className="card"><b>🏆 {g.name}</b><br /><span className="muted">{parts.join(' · ')}</span></div> : null
       })}

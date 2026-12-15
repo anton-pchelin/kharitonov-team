@@ -1,9 +1,10 @@
 // Данные атлета без интернета: тренировки ±2 недели, результаты и история лежат в телефоне (localStorage),
 // всё введённое сразу пишется туда и встаёт в очередь отправки. Очередь уходит, как только есть сеть.
-import { supabase } from '../supabase'
-import { addDays, today } from './dates'
+import { myId, supabase } from '../supabase'
+import { normalizeExerciseName } from '../search'
+import { addDays, mondayOf, today } from './dates'
 import { isComplex, type Workout, type WorkoutItem } from './workout'
-import type { MaxRecord } from './progress'
+import { exerciseKey, hasSetResult, type MaxRecord } from './progress'
 import { delBlob, getBlob, videoExt } from './videoUpload'
 
 export type SetResult = {
@@ -26,11 +27,14 @@ export type Comment = {
 /** Подход из прошлых тренировок — для подсказки «прошлый раз» и графиков. */
 export type PastSet = SetResult & { date: string; name: string; exercise_id: string | null }
 
-export type Cache = { workouts: Workout[]; results: SetResult[]; comments: Comment[]; history: PastSet[]; records: MaxRecord[]; syncedAt: string | null }
+export type Cache = {
+  workouts: Workout[]; results: SetResult[]; comments: Comment[]; history: PastSet[]; records: MaxRecord[]; syncedAt: string | null
+  loaded?: { from: string; to: string; week: string }
+}
 export type ItemEdit = Pick<WorkoutItem, 'name' | 'exercise_id' | 'plan_text' | 'result_type' | 'planned_sets' | 'timer'>
 
 export type Op =
-  | { t: 'set'; row: SetResult; at?: string }
+  | { t: 'set'; row: SetResult; at?: string; origin?: SetOrigin }
   | { t: 'unset'; item_id: string; set_no: number; at?: string }
   | { t: 'comment'; row: Comment }
   | { t: 'workout'; row: Workout }
@@ -158,19 +162,56 @@ async function send(op: Op, userId: string): Promise<{ error: { code?: string; m
 }
 
 export type Status = 'synced' | 'pending' | 'offline'
+type SetOp = Extract<Op, { t: 'set' }>
+type SetOrigin = { date: string; workout: string; name: string; key: string; type: string; previous?: SetResult }
+
+function originFor(cache: Cache, row: SetResult): SetOrigin | undefined {
+  const workout = cache.workouts.find((w) => w.workout_items?.some((i) => i.id === row.item_id))
+  const item = workout?.workout_items?.find((i) => i.id === row.item_id)
+  if (!workout || !item) return
+  return { date: workout.date, workout: workout.id, name: item.name, key: exerciseKey(item),
+    type: item.result_type, previous: cache.results.find((s) => sameSet(s, row)) }
+}
+
+/** Нельзя повторно записывать старый результат поверх другого упражнения или изменённого подхода. */
+export function canRestoreSet(op: SetOp, cache: Cache) {
+  const before = op.origin
+  const now = originFor(cache, op.row)
+  if (!before || !now || now.date < addDays(today(), -7) || now.date !== before.date ||
+    now.workout !== before.workout || now.key !== before.key || now.type !== before.type) return false
+  const fields = ['weight', 'reps', 'time_sec', 'meters', 'calories', 'rounds', 'hr', 'done'] as const
+  return fields.every((f) => (before.previous?.[f] ?? null) === (now.previous?.[f] ?? null))
+}
+
+/** После отказа сохраняем последнюю правку подхода, не задерживая остальные запросы. */
+function replacesSet(op: Op, { row, origin }: SetOp) {
+  if (op.t === 'set') return sameSet(op.row, row)
+  if (op.t === 'unset') return sameSet(op, row)
+  if (op.t === 'delete_item') return op.id === row.item_id
+  if (op.t === 'delete_workout') return origin?.workout === op.id
+  return false
+}
 
 /** Хранилище одного атлета. Экран подписывается через useSyncExternalStore. */
 export class OfflineStore {
   private cache: Cache
   private queue: Op[]
+  private rejected: SetOp[]
+  private retry = new Set<SetOp>()
+  private restorable = new Set<SetOp>()
+  private week = mondayOf(today())
   private listeners = new Set<() => void>()
   private flushing = false
   status: Status = 'pending'
   lastError = ''
+  storageError = false
+  loadError = false
+  get failedSets() { return this.rejected.map((op) => ({ op, canRetry: this.restorable.has(op) })) }
 
   constructor(private userId: string) {
     this.cache = this.read('cache', empty())
     this.queue = this.read('queue', [])
+    this.rejected = this.read('rejected', [])
     addEventListener('online', () => this.flush())
     addEventListener('offline', () => this.emit())
     this.emit()
@@ -181,8 +222,12 @@ export class OfflineStore {
     try { return JSON.parse(localStorage.getItem(this.key(k)) ?? '') as T } catch { return fallback }
   }
   private save() {
-    localStorage.setItem(this.key('cache'), JSON.stringify(this.cache))
-    localStorage.setItem(this.key('queue'), JSON.stringify(this.queue))
+    try {
+      localStorage.setItem(this.key('queue'), JSON.stringify(this.queue))
+      localStorage.setItem(this.key('rejected'), JSON.stringify(this.rejected))
+      localStorage.setItem(this.key('cache'), JSON.stringify(this.cache))
+      this.storageError = false
+    } catch { this.storageError = true }
   }
   private emit() {
     this.status = !navigator.onLine ? 'offline' : this.queue.length ? 'pending' : 'synced'
@@ -196,6 +241,13 @@ export class OfflineStore {
 
   /** Ввод атлета: сразу в телефон, потом — на сервер. */
   do(...ops: Op[]) {
+    for (const op of ops) {
+      if (op.t === 'set') {
+        const old = this.rejected.find((r) => this.restorable.has(r) && sameSet(r.row, op.row))
+        op.origin = old?.origin ?? originFor(this.cache, op.row)
+      }
+    }
+    this.rejected = this.rejected.filter((r) => !ops.some((op) => replacesSet(op, r)))
     this.cache = ops.reduce(applyLocal, this.cache)
     this.queue.push(...ops)
     this.save()
@@ -203,36 +255,82 @@ export class OfflineStore {
     this.flush()
   }
 
+  retryResult(op: SetOp) {
+    if (!navigator.onLine || !this.restorable.has(op)) return
+    this.retry.add(op)
+    void this.flush()
+  }
+
+  discardResult(op: SetOp) {
+    this.rejected = this.rejected.filter((r) => r !== op)
+    if (this.restorable.has(op)) {
+      const { item_id, set_no } = op.row
+      this.cache = applyLocal(this.cache, op.origin?.previous
+        ? { t: 'set', row: op.origin.previous } : { t: 'unset', item_id, set_no })
+    }
+    this.save()
+    this.emit()
+    void this.flush()
+  }
+
+  dismissError() {
+    this.lastError = ''
+    this.emit()
+  }
+
+  showWeek(date: string) {
+    this.week = mondayOf(date)
+    void this.flush()
+  }
+
   async flush() {
     if (this.flushing) return
     this.flushing = true
     try {
-      while (this.queue.length && navigator.onLine) {
-        const { error } = await send(this.queue[0], this.userId)
-        if (error && isNetworkError(error)) break
-        // ошибка самой базы (нет прав, неверные данные) повторами не лечится — снимаем, чтобы не держать очередь
-        if (error) this.lastError = error.message
-        this.queue.shift()
-        this.save()
+      // При смене аккаунта событие online приходит и хранилищам прежних пользователей.
+      while (navigator.onLine && await myId() === this.userId) {
+        if (!this.queue.length) {
+          const week = this.week
+          await this.refresh(week)
+          // За время чтения могли сменить неделю или записать подход.
+          if (!this.queue.length && this.week === week) break
+        } else {
+          const op = this.queue[0]
+          const { error } = await send(op, this.userId)
+          if (await myId() !== this.userId) break
+          if (error && isNetworkError(error)) break
+          this.queue.shift()
+          if (error && op.t === 'set') {
+            const next = this.queue.find((candidate) => replacesSet(candidate, op))
+            // Если и вес, и повторы вводились без сети, исходная версия на сервере не изменилась.
+            if (next?.t === 'set') next.origin = op.origin ?? next.origin
+            else if (!next) this.rejected.push(op)
+          } else if (error) this.lastError = error.message
+          this.save()
+        }
       }
-      if (!this.queue.length && navigator.onLine) await this.refresh()
+    } catch {
+      this.loadError = true
     } finally {
+      this.retry.clear()
       this.flushing = false
       this.emit()
     }
   }
 
   /** Получаем все страницы годовой истории, иначе сервер обрезает длинный список. */
-  private async loadSetHistory() {
+  private async loadSetHistory(week: string) {
     type Row = SetResult & { workout_items: { name: string; exercise_id: string | null; workouts: { date: string } } }
     const rows: Row[] = []
     const from = addDays(today(), -365)
     const size = 500
     for (let offset = 0; ; offset += size) {
-      const { data, error } = await supabase.from('set_results')
+      let query = supabase.from('set_results')
         .select('item_id, set_no, weight, reps, time_sec, meters, calories, rounds, hr, done, workout_items!inner(name, exercise_id, workouts!inner(date))')
-        .eq('athlete_id', this.userId).gte('workout_items.workouts.date', from)
-        .order('item_id').order('set_no').range(offset, offset + size - 1)
+        .eq('athlete_id', this.userId)
+      if (week < from) query = query.or(`date.gte.${from},and(date.gte.${week},date.lte.${addDays(week, 6)})`, { referencedTable: 'workout_items.workouts' })
+      else query = query.gte('workout_items.workouts.date', from)
+      const { data, error } = await query.order('item_id').order('set_no').range(offset, offset + size - 1)
       if (error) return { rows, error }
       const page = data as unknown as Row[]
       rows.push(...page)
@@ -241,42 +339,59 @@ export class OfflineStore {
   }
 
   /** Свежие данные с сервера + поверх них ещё не отправленное. */
-  private async refresh() {
+  private async refresh(week: string) {
     const from = addDays(today(), -7)
     const to = addDays(today(), 14)
+    const end = addDays(week, 6)
+    const days = supabase.from('workouts').select('*, workout_items(*)').eq('athlete_id', this.userId)
     const [w, r, rec] = await Promise.all([
-      supabase.from('workouts').select('*, workout_items(*)').eq('athlete_id', this.userId).gte('date', from).lte('date', to),
-      this.loadSetHistory(),
+      week < from || end > to
+        ? days.or(`and(date.gte.${from},date.lte.${to}),and(date.gte.${week},date.lte.${end})`)
+        : days.gte('date', from).lte('date', to),
+      this.loadSetHistory(week),
       supabase.from('records').select('exercise_id, name, weight, reps').eq('athlete_id', this.userId),
     ])
-    if (w.error || r.error || rec.error) return
+    if (w.error || r.error || rec.error) { this.loadError = true; return }
     const workouts = w.data as Workout[]
     const ids = workouts.map((x) => x.id)
     const c = ids.length ? await supabase.from('comments').select('*').in('workout_id', ids).order('created_at') : { data: [], error: null }
-    if (c.error) return
+    if (c.error) { this.loadError = true; return }
+    if (this.week !== week || await myId() !== this.userId) return
+    this.loadError = false
     const rows = r.rows
     const itemIds = new Set(workouts.flatMap((x) => (x.workout_items ?? []).map((i) => i.id)))
     let cache: Cache = {
       workouts,
+      loaded: { from, to, week },
       results: rows.filter((x) => itemIds.has(x.item_id)).map(({ workout_items: _, ...s }) => s),
       comments: c.data as Comment[],
       history: rows.map(({ workout_items: i, ...s }) => ({ ...s, name: i.name, exercise_id: i.exercise_id, date: i.workouts.date })),
       records: rec.data as MaxRecord[],
       syncedAt: new Date().toISOString(),
     }
+    this.restorable.clear()
+    this.rejected = this.rejected.filter((op) => {
+      if (!canRestoreSet(op, cache)) return true
+      if (this.retry.delete(op)) {
+        this.queue.push(op)
+        return false
+      }
+      this.restorable.add(op)
+      cache = applyLocal(cache, op)
+      return true
+    })
     for (const op of this.queue) cache = applyLocal(cache, op)
     this.cache = cache
     this.save()
   }
 }
 
-const norm = (s: string) => s.toLowerCase().replaceAll('ё', 'е').trim()
-
 /** Подходы этого упражнения с прошлой тренировки (раньше даты date). */
 export function previousSets(history: PastSet[], item: Pick<WorkoutItem, 'name' | 'exercise_id'>, date: string): PastSet[] {
   if (isComplex(item)) return []  // комплексы все разные — сравнивать не с чем
-  const same = history.filter((h) => h.date < date &&
-    (item.exercise_id && h.exercise_id ? h.exercise_id === item.exercise_id : norm(h.name) === norm(item.name)))
+  const key = normalizeExerciseName(item.name)
+  const same = history.filter((h) => h.date < date && hasSetResult(h) && !isComplex(h) &&
+    (item.exercise_id && h.exercise_id ? h.exercise_id === item.exercise_id : normalizeExerciseName(h.name) === key))
   const last = same.reduce((d, h) => (h.date > d ? h.date : d), '')
   return same.filter((h) => h.date === last).sort((a, b) => a.set_no - b.set_no)
 }

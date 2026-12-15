@@ -1,13 +1,30 @@
 // Расчёты прогресса: расчётный максимум, рекорды, недельная регулярность.
-import type { PastSet } from './offline'
+import type { PastSet, SetResult } from './offline'
 import { mondayOf } from './dates'
+import { normalizeExerciseName } from '../search'
 
 /** Расчётный 1ПМ по формуле Эпли: вес × (1 + повторы/30); на 1 повтор — сам вес. */
 export const epley = (weight: number, reps: number) => (reps > 1 ? weight * (1 + reps / 30) : weight)
 
-const norm = (s: string) => s.toLowerCase().replaceAll('ё', 'е').trim()
 /** Одно упражнение в истории: по id из базы, иначе по названию. */
-export const exerciseKey = (s: { exercise_id: string | null; name: string }) => s.exercise_id ?? 'name:' + norm(s.name)
+export const exerciseKey = (s: { exercise_id: string | null; name: string }) => s.exercise_id ?? 'name:' + normalizeExerciseName(s.name)
+
+/** После отмены галочки в базе может остаться пустая строка. Введённые числа сохраняем. */
+export const hasSetResult = (s: SetResult) => s.done || s.weight != null || s.reps != null || s.time_sec != null ||
+  s.meters != null || s.rounds != null || s.calories != null || s.hr != null
+
+/** Запросы передают стабильную сортировку. При ошибке любой страницы не показываем неполные рекорды. */
+export async function loadProgressPages<T>(load: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>): Promise<T[]> {
+  const rows: T[] = []
+  const size = 500
+  for (let from = 0; ; from += size) {
+    const { data, error } = await load(from, from + size - 1)
+    if (error) throw error
+    if (!data) throw new Error('Нет данных страницы')
+    rows.push(...data)
+    if (data.length < size) return rows
+  }
+}
 
 export type Point = { x: string; y: number }
 
@@ -18,12 +35,14 @@ export function weightSeries(sets: PastSet[]): { best: Point[]; e1rm: Point[] } 
     const w = Number(s.weight ?? 0)
     if (!(w > 0)) continue
     const cur = byDate.get(s.date) ?? { best: 0, e1rm: 0 }
-    byDate.set(s.date, { best: Math.max(cur.best, w), e1rm: Math.max(cur.e1rm, epley(w, s.reps ?? 1)) })
+    cur.best = Math.max(cur.best, w)
+    if (s.reps != null && s.reps > 0) cur.e1rm = Math.max(cur.e1rm, epley(w, s.reps))
+    byDate.set(s.date, cur)
   }
   const dates = [...byDate.keys()].sort()
   return {
     best: dates.map((x) => ({ x, y: byDate.get(x)!.best })),
-    e1rm: dates.map((x) => ({ x, y: Math.round(byDate.get(x)!.e1rm * 10) / 10 })),
+    e1rm: dates.filter((x) => byDate.get(x)!.e1rm > 0).map((x) => ({ x, y: Math.round(byDate.get(x)!.e1rm * 10) / 10 })),
   }
 }
 
@@ -40,23 +59,28 @@ export function fieldSeries(sets: PastSet[], field: 'reps' | 'time_sec' | 'meter
   return [...byDate.keys()].sort().map((x) => ({ x, y: byDate.get(x)! }))
 }
 
-export type Records = { e1rm?: number; byReps: { reps: number; weight: number }[]; maxReps?: number; bestTime?: number; bestMeters?: number }
+export type Records = {
+  e1rm?: number; byReps: { reps: number; weight: number }[]; maxReps?: number; bestWeight?: number
+  bestTime?: number; bestMeters?: number; bestCalories?: number; bestRounds?: number
+}
 
-/** Рекорды из всех подходов: лучший вес на 1/3/5/10 повторений, 1ПМ, максимум повторов, лучшее время и дистанция. */
+/** Лучший вес, вес на 1/3/5/10 повторений, 1ПМ и отдельные рекорды по каждому виду результата. */
 export function records(sets: PastSet[], lowerIsBetter = false): Records {
   const r: Records = { byReps: [] }
   for (const n of [1, 3, 5, 10]) {
-    const w = Math.max(0, ...sets.filter((s) => (s.reps ?? 0) >= n && s.weight != null).map((s) => Number(s.weight)))
+    const w = sets.reduce((best, s) => (s.reps ?? 0) >= n ? Math.max(best, s.weight ?? 0) : best, 0)
     if (w > 0) r.byReps.push({ reps: n, weight: w })
   }
-  const e = Math.max(0, ...sets.filter((s) => s.weight != null && (s.reps ?? 0) > 0).map((s) => epley(Number(s.weight), s.reps!)))
-  if (e > 0) r.e1rm = Math.round(e * 10) / 10
-  const reps = sets.map((s) => s.reps).filter((v): v is number => v != null)
-  if (reps.length) r.maxReps = Math.max(...reps)
-  const times = sets.map((s) => s.time_sec).filter((v): v is number => v != null)
-  if (times.length) r.bestTime = lowerIsBetter ? Math.min(...times) : Math.max(...times)
-  const m = sets.map((s) => s.meters).filter((v): v is number => v != null).map(Number)
-  if (m.length) r.bestMeters = Math.max(...m)
+  const e = bestSetMax(sets)
+  if (e != null) r.e1rm = Math.round(e * 10) / 10
+  for (const s of sets) {
+    if (s.weight != null && s.weight > 0) r.bestWeight = Math.max(r.bestWeight ?? 0, s.weight)
+    if (!s.weight && s.reps != null) r.maxReps = Math.max(r.maxReps ?? 0, s.reps)
+    if (s.meters != null) r.bestMeters = Math.max(r.bestMeters ?? 0, s.meters)
+    if (s.calories != null) r.bestCalories = Math.max(r.bestCalories ?? 0, s.calories)
+    if (s.rounds != null) r.bestRounds = Math.max(r.bestRounds ?? 0, s.rounds)
+    if (s.time_sec != null) r.bestTime = (lowerIsBetter ? Math.min : Math.max)(r.bestTime ?? s.time_sec, s.time_sec)
+  }
   return r
 }
 
@@ -118,11 +142,11 @@ export function matchSet(max: number | null, { weight, reps }: WeightReps): { we
     const raw = reps === 1 ? max : max / (1 + reps / 30)
     const rounded = Math.round(raw / 2.5) * 2.5
     const load = rounded > max ? Math.floor(max / 2.5) * 2.5 : rounded
-    return load > 0 ? { weight: load } : {}
+    return load > 0 && load < 1000 ? { weight: load } : {}
   }
   if (reps == null && typeof weight === 'number' && Number.isFinite(weight) && weight > 0 && weight <= max) {
     const predicted = Math.max(1, Math.round(30 * (max / weight - 1)))
-    return Number.isFinite(predicted) ? { reps: predicted } : {}
+    return predicted < 10000 ? { reps: predicted } : {}
   }
   return {}
 }

@@ -51,6 +51,17 @@ function parse(f: Field, text: string) {
   return value != null && (f === 'reps' || f === 'rounds' || f === 'hr') ? Math.round(value) : value
 }
 
+function fieldError(f: Field, text?: string) {
+  if (!text?.trim() || (f === 'time_sec' && text === ':')) return ''
+  const n = parse(f, text)
+  if (n == null || (f !== 'time_sec' && !/^\d*([.,]\d*)?$/.test(text.trim()))) return 'Проверьте число. Результат не сохранён.'
+  if (f === 'weight' && n >= 1000) return 'Вес должен быть меньше 1000 кг.'
+  if (f === 'reps' && n >= 10000) return 'Укажите не больше 9999 повторений.'
+  if (f === 'hr' && n > 300) return 'Пульс не может превышать 300 уд/мин.'
+  if ((f === 'rounds' || f === 'time_sec') && n > 2147483647) return 'Значение слишком велико.'
+  return ''
+}
+
 /** Сколько заданий сделано: у задания есть хотя бы один отмеченный или заполненный подход. */
 export function progress(items: WorkoutItem[], results: SetResult[]) {
   const done = items.filter((i) => results.some((r) => r.item_id === i.id && (r.done || FIELDS[i.result_type].some((f) => r[f] != null)))).length
@@ -175,7 +186,7 @@ function ItemView(p: ViewProps & { item: WorkoutItem; label: string; note: strin
         <SetRow key={n} n={n} perRound={perRound} type={item.result_type} value={mine.find((r) => r.set_no === n)} hint={prev.find((r) => r.set_no === n)}
           bestMax={item.result_type === 'weight_reps' && !complex
             ? bestSetMax([...earlier, ...currentSets.filter((r) => r.item_id !== item.id || r.set_no !== n)]) : null}
-          record={isRecordSet(mine.find((r) => r.set_no === n)?.weight, mine.find((r) => r.set_no === n)?.reps, earlier)}
+          record={!complex && isRecordSet(mine.find((r) => r.set_no === n)?.weight, mine.find((r) => r.set_no === n)?.reps, earlier)}
           gym={p.gym} pctKg={item.pct != null && p.maxes ? (() => { const m = maxFor(item, p.history, p.maxes); return m ? pctWeight(item.pct, m) : null })() : null}
           editable={p.editable} onPut={(patch) => put(n, patch)} />
       )).flatMap((row, k) => {
@@ -216,6 +227,7 @@ function SetRow({ n, perRound, type, value, hint, bestMax, record, editable, onP
   const fields = FIELDS[type]
   const [draft, setDraft] = useState<Partial<Record<Field, string>>>({})
   const [calc, setCalc] = useState(false)
+  const error = fields.map((f) => fieldError(f, draft[f])).find(Boolean)
   const rowLabel = `${perRound ? 'раунд' : 'подход'} ${n}`
   const text = (f: Field) => draft[f] ?? show(f, value?.[f])
   // ерунда в кардио (0 метров, пульс 300) — подсветить; сохранять не мешаем
@@ -225,7 +237,7 @@ function SetRow({ n, perRound, type, value, hint, bestMax, record, editable, onP
   const match: Partial<Record<Field, number>> = matching ? matchSet(bestMax, { weight: typed('weight'), reps: typed('reps') }) : {}
   const previous = (f: Field) => matching ? null : hint?.[f]
   const commit = (f: Field) => {
-    if (draft[f] === undefined) return
+    if (draft[f] === undefined || fieldError(f, draft[f])) return
     const v = parse(f, draft[f]!)
     setDraft((d) => ({ ...d, [f]: undefined }))
     if (v !== (value?.[f] ?? null)) onPut({ [f]: v })
@@ -248,13 +260,18 @@ function SetRow({ n, perRound, type, value, hint, bestMax, record, editable, onP
         </span>
       ))}
       {calc && gym && <Plates weight={parseNum(draft.weight ?? '') ?? value?.weight ?? match.weight ?? previous('weight') ?? pctKg ?? null} gym={gym} />}
-      <button className={'round-check' + (value?.done ? ' on' : '')} disabled={!editable} aria-label={`${perRound ? 'Раунд' : 'Подход'} ${n} выполнен`}
+      <button className={'round-check' + (value?.done ? ' on' : '')} disabled={!editable || !!error} aria-label={`${perRound ? 'Раунд' : 'Подход'} ${n} выполнен`}
         onClick={() => {
+          if (value?.done) {
+            onPut({ done: false })
+            return
+          }
           // ✓ на пустом подходе берёт подсказку «прошлый раз»
           const filled = Object.fromEntries(fields.map((f) => [f, draft[f] !== undefined ? parse(f, draft[f]!) : value?.[f] ?? match[f] ?? previous(f) ?? null]))
-          onPut({ ...filled, done: !value?.done })
+          onPut({ ...filled, done: true })
           setDraft({})
         }}>✓</button>
+      {error && <small className="error" role="alert">{error}</small>}
     </div>
   )
 }

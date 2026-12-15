@@ -3,7 +3,8 @@ import { DndContext, PointerSensor, KeyboardSensor, closestCenter, useSensor, us
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { createCatalogExercise, supabase } from '../supabase'
-import { exactExercise, searchExercises, type Exercise } from '../search'
+import { exactExercise, normalizeExerciseName as norm, searchExercises, type Exercise } from '../search'
+import { fmtNum, parseNum } from '../lib/format'
 import { fmtDay, mondayOf } from '../lib/dates'
 import { COMPLEX_RESULTS, MAX_RESULT_ROWS, RESULT_TYPES, appendItems, complexName, complexPerRound, complexRounds, complexTimerRounds, complexTitle, isComplex, isGroupStart, itemLabels, type ResultType, type Workout, type WorkoutItem } from '../lib/workout'
 import { TimerFields } from './TimerFields'
@@ -37,17 +38,14 @@ const blank = (s: Partial<Suggestion> & { name: string }, position: number): Wor
   block_note: '',
 })
 
-const norm = (s: string) => s.toLowerCase().replaceAll('ё', 'е')
-
-/** Редактор тренировки тренера. Ничего не создаётся в базе до «Сохранить». */
-
+const usesWeight = (type: ResultType) => type === 'weight_reps' || type === 'weight'
 
 /** Снимок тренировки для шаблона или дня программы — без id, чтобы копии не путались с оригиналом. */
 export const snapshot = (items: WorkoutItem[]) =>
   items.filter((i) => !i.self).sort((a, b) => a.position - b.position)
     .map(({ id: _id, workout_id: _w, self: _s, ...rest }, position) => ({ ...rest, position }))
 
-export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout, template, heading, save: saveOverride, draftScope, existingId, exercises, onClose, onSaved }: {
+export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout, template, heading, save: saveOverride, draftScope, existingId, exercises, onCatalog, recordedItems, onClose, onSaved }: {
   athleteId?: string
   athleteName?: string
   date?: string
@@ -57,7 +55,9 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
   save?: (d: Draft, id: string, signal: AbortSignal) => Promise<string | null>
   draftScope: readonly (string | number)[]
   existingId?: string
-  exercises: Exercise[]
+  exercises: Exercise[] | null
+  onCatalog: (exercise: Exercise) => void
+  recordedItems?: Set<string>
   onClose: () => void
   onSaved: () => void
 }) {
@@ -80,7 +80,9 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
-  const [newComplex, setNewComplex] = useState<string | null>(null)
+  const [newItem, setNewItem] = useState<string | null>(null)
+  const [addingExercise, setAddingExercise] = useState(false)
+  const [choosing, setChoosing] = useState(false)
   const errorText = useRef<HTMLParagraphElement>(null)
   useEffect(() => { if (error) errorText.current?.scrollIntoView({ block: 'nearest' }) }, [error])
   const box = useRef<HTMLElement>(null)
@@ -106,7 +108,13 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
     setTitle(stored.title)
     setPrescription(stored.prescription)
     setPublished(stored.published)
-    setItems(stored.items)
+    setItems(stored.items.map((item) => {
+      if (!recordedItems?.has(item.id)) return item
+      const current = initial.items.find((i) => i.id === item.id)
+      if (!current) return item
+      // Атлет мог записать результат уже после сохранения черновика.
+      return { ...item, name: current.name, exercise_id: current.exercise_id, result_type: current.result_type }
+    }))
     setStored(null)
   }
 
@@ -152,22 +160,25 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
     },
   }
 
-  const addComplex = () => {
-    const item = blank({ name: complexName(5), result_type: 'time', planned_sets: 1 }, items.length)
+  const addItem = (suggestion: Parameters<typeof blank>[0]) => {
+    const item = blank(suggestion, items.length)
     setItems((list) => [...list, item])
-    setNewComplex(item.id)
+    setNewItem(item.id)
   }
 
   const save = async () => {
     if (!items.length && !workout) return setError('Добавьте хотя бы одно задание')
     if (items.some((i) => !i.name.trim())) return setError('У каждого задания должно быть название')
+    if (items.some((i) => usesWeight(i.result_type) && i.pct != null && !(i.pct > 0 && i.pct <= 200)))
+      return setError('Укажите процент от 1ПМ больше нуля и не выше 200 или очистите поле.')
     setBusy(true)
     setError('')
     const clean = items.map((i, position) => {
       const complex = isComplex(i)
       const title = complex ? complexTitle(i.name) : ''
       const rounds = complex && complexPerRound(i.result_type) ? complexTimerRounds(i.timer) : null
-      return { ...i, position, name: title || rounds != null ? complexName(rounds ?? complexRounds(i.name), title.trim()) : i.name.trim() }
+      return { ...i, position, pct: !complex && usesWeight(i.result_type) ? i.pct : null,
+        name: title || rounds != null ? complexName(rounds ?? complexRounds(i.name), title.trim()) : i.name.trim() }
     })
     try {
       await withDeadline(async (signal) => {
@@ -207,7 +218,7 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
     <section ref={box} className="editor card">
       <div className="row-between">
         <b>{heading ?? `${fmtDay(workout?.date ?? date)} — ${athleteName}`}</b>
-        <button className="back" onClick={close} disabled={busy}>✕</button>
+        <button className="back" onClick={close} disabled={busy || addingExercise}>✕</button>
       </div>
       <fieldset disabled={busy} className="workout-fields">
       {!saveOverride && (
@@ -224,15 +235,16 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
           {items.map((it, i) => (
             <ItemRow key={it.id} item={it} label={labels[i]} groupStart={isGroupStart(items, i)}
               inGroup={labels[i].length > String(parseInt(labels[i])).length}
-              hasNext={i < items.length - 1} revealDescription={it.id === newComplex}
+              hasNext={i < items.length - 1} revealDescription={it.id === newItem}
+              exercises={exercises ?? []} recorded={!!recordedItems?.has(it.id)}
               onChange={(p) => update(it.id, p)}
               onMenu={(action) => (action === 'template' ? menu.toTemplate(it) : menu[action](i))} />
           ))}
         </SortableContext>
       </DndContext>
 
-      <AddItem athleteId={athleteId} exercises={exercises} onAdd={(s) => setItems((l) => [...l, blank(s, l.length)])} />
-      <button type="button" className="btn secondary" onClick={addComplex}>+ Комплекс</button>
+      <AddItem athleteId={athleteId} exercises={exercises} onAdd={addItem} onCatalog={onCatalog} open={choosing} setOpen={setChoosing}
+        busy={addingExercise} setBusy={setAddingExercise} />
       {athleteId && (picking
         ? <PickWorkout athleteId={athleteId} monday={mondayOf(workout?.date ?? date)}
             onPick={(w) => { setItems((l) => appendItems(l, w.workout_items ?? [])); setPicking(false) }} onCancel={() => setPicking(false)} />
@@ -241,13 +253,15 @@ export function WorkoutEditor({ athleteId, athleteName = '', date = '', workout,
       </fieldset>
       {storageError && <p className="error">Не удалось записать черновик на телефон. Сохраните тренировку перед выходом.</p>}
       {error && <><p ref={errorText} className="error" role="alert">{error}</p><DiagnosticButton /></>}
-      <button className="btn" onClick={save} disabled={busy}>{busy ? 'Сохраняю…' : 'Сохранить'}</button>
+      <button className="btn" onClick={save} disabled={busy || choosing}>{busy ? 'Сохраняю…' : 'Сохранить'}</button>
     </section>
   )
 }
 
-function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription, onChange, onMenu }: {
+function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription, exercises, recorded, onChange, onMenu }: {
   item: WorkoutItem
+  exercises: Exercise[]
+  recorded: boolean
   label: string
   groupStart: boolean
   inGroup: boolean
@@ -258,6 +272,7 @@ function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription,
 }) {
   const { attributes, listeners, setNodeRef, transform, transition } = useSortable({ id: item.id })
   const plan = useRef<HTMLTextAreaElement>(null)
+  const [percent, setPercent] = useState<string>()
   useEffect(() => {
     if (revealDescription) plan.current?.scrollIntoView({ block: 'center' })
   }, [revealDescription])
@@ -286,7 +301,12 @@ function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription,
         <b className="item-label">{label}</b>
         {complex ? <input className="item-name" aria-label="Название комплекса" placeholder="Название комплекса" value={title}
           onChange={(e) => onChange({ name: complexName(item.result_type === 'rounds' ? null : rounds, e.target.value) })} />
-          : <input className="item-name" value={item.name} onChange={(e) => onChange({ name: e.target.value })} aria-label="Название" />}
+          : <input className="item-name" value={item.name} aria-label="Название упражнения" readOnly={recorded}
+              onChange={(e) => {
+                const name = e.target.value
+                const exercise_id = exactExercise(exercises, name)?.id ?? null
+                if (!isComplex({ name: name.trim(), exercise_id })) onChange({ name, exercise_id })
+              }} />}
         <details className="menu">
           <summary aria-label="Меню задания">⋯</summary>
           <div className="menu-list">
@@ -298,6 +318,8 @@ function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription,
           </div>
         </details>
       </div>
+      {!complex && <small className="muted">{recorded ? 'Уже есть результаты. Название и тип результата закреплены.'
+        : item.exercise_id ? 'Из базы · история по упражнению' : 'История по названию упражнения'}</small>}
       <div className="format-bar">
         <button type="button" onClick={() => wrap('**')}><b>Ж</b></button>
         <button type="button" onClick={() => wrap('*')}><i>К</i></button>
@@ -310,7 +332,7 @@ function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription,
         onChange={(e) => onChange({ video_url: e.target.value || null })} />
       {complex ? (
         <div className="row">
-          <select value={item.result_type} aria-label="Результат комплекса" onChange={(e) => {
+          <select value={item.result_type} disabled={recorded} aria-label="Результат комплекса" onChange={(e) => {
             const t = e.target.value as ResultType
             onChange({ result_type: t, name: complexName(t === 'rounds' ? null : rounds, title) })
           }}>
@@ -325,14 +347,22 @@ function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription,
             </div>
           )}
         </div>
-      ) : <div className="row">
-        <select value={item.result_type} onChange={(e) => onChange({ result_type: e.target.value as ResultType })} aria-label="Тип результата">
+      ) : <div className="row exercise-result">
+        <select value={item.result_type} disabled={recorded} onChange={(e) => {
+          const result_type = e.target.value as ResultType
+          onChange({ result_type, pct: usesWeight(result_type) ? item.pct : null })
+        }} aria-label="Тип результата">
           {RESULT_TYPES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
         </select>
-        {['weight_reps', 'weight'].includes(item.result_type) && (
+        {usesWeight(item.result_type) && (
           <label className="pct-input">
-            <input inputMode="decimal" placeholder="%" value={item.pct ?? ''} aria-label="% от 1ПМ"
-              onChange={(e) => onChange({ pct: e.target.value ? Number(e.target.value.replace(',', '.')) || null : null })} />
+            <input inputMode="decimal" placeholder="%" value={percent ?? fmtNum(item.pct)} aria-label="% от 1ПМ"
+              onBlur={() => setPercent(undefined)} onChange={(e) => {
+                const raw = e.target.value
+                if (!/^\d*([.,]\d*)?$/.test(raw)) return
+                setPercent(raw)
+                onChange({ pct: parseNum(raw) })
+              }} />
             <span className="muted">% 1ПМ</span>
           </label>
         )}
@@ -346,52 +376,63 @@ function ItemRow({ item, label, groupStart, inGroup, hasNext, revealDescription,
   )
 }
 
-/** «+ Задание»: поиск сразу в истории атлета, шаблонах тренера и базе упражнений. */
-function AddItem({ athleteId, exercises, onAdd }: { athleteId?: string; exercises: Exercise[]; onAdd: (s: Suggestion) => void }) {
+/** Сначала выбираем упражнение. Комплексы и их шаблоны остаются отдельным вариантом. */
+function AddItem({ athleteId, exercises, onAdd, onCatalog, busy, setBusy, open, setOpen }: {
+  athleteId?: string; exercises: Exercise[] | null; onAdd: (s: Parameters<typeof blank>[0]) => void
+  onCatalog: (exercise: Exercise) => void; busy: boolean; setBusy: (busy: boolean) => void
+  open: boolean; setOpen: (open: boolean) => void
+}) {
   const [q, setQ] = useState('')
-  const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
   const pending = useRef(new Map<string, string>())
-  const [added, setAdded] = useState<Exercise[]>([])
   const [history, setHistory] = useState<Suggestion[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
 
   useEffect(() => {
     if (athleteId) supabase.from('workout_items')
       .select('name, exercise_id, plan_text, video_url, result_type, planned_sets, workouts!inner(athlete_id, date)')
-      .eq('workouts.athlete_id', athleteId).eq('self', false).limit(1000)
+      .eq('workouts.athlete_id', athleteId).order('workouts(date)', { ascending: false }).limit(1000)
       .then(({ data }) => {
         const rows = ((data ?? []) as unknown as (Suggestion & { workouts: { date: string } })[])
           .sort((a, b) => b.workouts.date.localeCompare(a.workouts.date))
         const seen = new Set<string>()
-        // последнее назначение каждого упражнения
-        setHistory(rows.filter((r) => !seen.has(norm(r.name)) && !!seen.add(norm(r.name))))
+        setHistory(rows.filter((r) => {
+          const key = r.exercise_id ?? norm(r.name)
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        }))
       })
     supabase.from('item_templates').select('*').order('name').then(({ data }) => setTemplates((data ?? []) as Template[]))
   }, [athleteId])
 
-  const catalog = [...added, ...exercises]
-  const matchInCatalog = q.trim() ? exactExercise(catalog, q) : undefined
+  const name = q.trim()
+  const matchInCatalog = name && exercises ? exactExercise(exercises, name) : undefined
   const words = norm(q).split(/\s+/).filter(Boolean)
   const match = (name: string) => words.every((w) => norm(name).includes(w))
-  const found = words.length ? {
-    history: history.filter((h) => match(h.name)).slice(0, 5),
-    templates: templates.filter((t) => match(t.name)).slice(0, 5),
-    base: searchExercises(catalog, q).slice(0, 8),
-  } : null
+  const recent = history.filter((h) => !isComplex(h) && match(h.name)).slice(0, 5)
+  const saved = templates.filter((t) => !isComplex(t) && match(t.name)).slice(0, 5)
+  const complexes = name ? [...templates, ...history].filter((s) => isComplex(s) && match(s.name)).slice(0, 5) : []
+  const base = name && exercises ? searchExercises(exercises, name).slice(0, 8) : []
 
-  const pick = (s: Suggestion) => { onAdd(s); setQ('') }
+  const close = () => { setOpen(false); setQ(''); setError(false) }
+  const pick = (s: Parameters<typeof blank>[0]) => { onAdd(s); close() }
+  const pickExercise = (e: Exercise) => pick({
+    name: e.name, exercise_id: e.id, video_url: e.video_url, result_type: e.default_result_type ?? 'weight_reps',
+    planned_sets: e.default_result_type === 'cardio' || e.default_result_type === 'check' ? 1 : 3,
+  })
   const addNew = async () => {
-    const name = q.trim()
-    const id = pending.current.get(name) ?? crypto.randomUUID()
-    pending.current.set(name, id)
+    if (!name || busy || !exercises || matchInCatalog) return
+    const key = norm(name)
+    const id = pending.current.get(key) ?? crypto.randomUUID()
+    pending.current.set(key, id)
     setBusy(true)
     setError(false)
     try {
       const exercise = await createCatalogExercise(id, name, 'coach')
-      pending.current.delete(name)
-      setAdded((previous) => [...previous, exercise])
-      pick({ name, exercise_id: id, plan_text: '', video_url: null, result_type: 'weight_reps', planned_sets: 3 })
+      pending.current.delete(key)
+      onCatalog(exercise)
+      pickExercise(exercise)
     } catch (cause) {
       recordFailure('Редактор тренировки', 'Добавление упражнения', cause)
       setError(true)
@@ -400,29 +441,40 @@ function AddItem({ athleteId, exercises, onAdd }: { athleteId?: string; exercise
     }
   }
 
+  if (!open) return <div className="row add-types">
+    <button type="button" className="btn secondary" onClick={() => setOpen(true)}>+ Упражнение</button>
+    <button type="button" className="btn secondary" onClick={() => pick({ name: complexName(5), result_type: 'time', planned_sets: 1 })}>+ Комплекс</button>
+  </div>
+
   return (
     <div className="add-item">
-      <label>Поиск по названию упражнения
-        <input type="search" placeholder="Присед, жим…" value={q} disabled={busy} onChange={(e) => { setQ(e.target.value); setError(false) }} />
+      <label>Название упражнения
+        <input autoFocus type="search" placeholder="Поиск или новое название" value={q} disabled={busy}
+          onKeyDown={(e) => { if (e.key === 'Escape') close() }}
+          onChange={(e) => { setQ(e.target.value); setError(false) }} />
       </label>
-      {found && (
+      <small className="muted">Выберите знакомое упражнение, чтобы продолжить его историю и обновлять рекорды.</small>
+      {(name || recent.length > 0 || saved.length > 0) && (
         <fieldset disabled={busy} className="suggest workout-fields">
-          {found.history.length > 0 && <small className="muted">История этого атлета</small>}
-          {found.history.map((h, i) => (
+          {recent.length > 0 && <small className="muted">История этого атлета</small>}
+          {recent.map((h, i) => (
             <button key={'h' + i} onClick={() => pick(h)}><b>{h.name}</b> <span className="muted">{h.plan_text.split('\n')[0]}</span></button>
           ))}
-          {found.templates.length > 0 && <small className="muted">Мои шаблоны</small>}
-          {found.templates.map((t) => <button key={t.id} onClick={() => pick(t)}><b>{t.name}</b> <span className="muted">{t.plan_text.split('\n')[0]}</span></button>)}
-          {found.base.length > 0 && <small className="muted">База упражнений</small>}
-          {found.base.map((e) => (
-            <button key={e.id} onClick={() => pick({ name: e.name, exercise_id: e.id, plan_text: '', video_url: e.video_url, result_type: e.default_result_type ?? 'weight_reps', planned_sets: e.default_result_type === 'cardio' ? 1 : 3 })}>
-              {e.name}
-            </button>
-          ))}
-          {!matchInCatalog && <button onClick={addNew}>{busy ? 'Добавляю…' : '+ Новое упражнение «' + q.trim() + '»'}</button>}
+          {saved.length > 0 && <small className="muted">Мои шаблоны</small>}
+          {saved.map((t) => <button key={t.id} onClick={() => pick(t)}><b>{t.name}</b> <span className="muted">{t.plan_text.split('\n')[0]}</span></button>)}
+          {base.length > 0 && <small className="muted">База упражнений</small>}
+          {base.map((e) => <button key={e.id} onClick={() => pickExercise(e)}>{e.name}</button>)}
+          {!exercises && <small className="muted">Загружаю базу упражнений…</small>}
+          {exercises && name && !matchInCatalog && <>
+            <button onClick={addNew}>{busy ? 'Добавляю…' : '+ Новое упражнение «' + name + '» в базу и в тренировку'}</button>
+            {!isComplex({ name, exercise_id: null }) && <button onClick={() => pick({ name })}>Только в тренировку</button>}
+          </>}
+          {complexes.length > 0 && <small className="muted">Комплексы из шаблонов и истории · без рекордов</small>}
+          {complexes.map((c, i) => <button key={'c' + i} onClick={() => pick(c)}>{c.name} {c.plan_text.split('\n')[0]}</button>)}
         </fieldset>
       )}
       {error && <><p className="error" role="alert">Не удалось добавить упражнение. Проверьте связь и повторите.</p><DiagnosticButton /></>}
+      <button type="button" className="link-btn" disabled={busy} onClick={close}>Отмена</button>
     </div>
   )
 }

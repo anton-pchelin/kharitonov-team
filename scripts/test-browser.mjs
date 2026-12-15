@@ -237,7 +237,8 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
         })
         try {
           await openEditor(page)
-          await page.getByLabel('Поиск по названию упражнения').fill('Тестовый присед')
+          await page.getByRole('button', { name: '+ Упражнение', exact: true }).click()
+          await page.getByRole('searchbox', { name: 'Название упражнения' }).fill('Тестовый присед')
           await page.getByRole('button', { name: /Новое упражнение/ }).click()
           await arrived.wait
           assert.equal(await page.getByRole('button', { name: 'Добавляю…', exact: true }).isDisabled(), true)
@@ -248,6 +249,142 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
           assert.equal(writes.length, 2)
           assert.deepEqual(writes[0], writes[1])
         } finally { release.release(); await page.context().close() }
+      })
+
+      await suite.test('тренер дожидается базы и не меняет связь упражнения с уже записанным подходом', async () => {
+        const delay = hold()
+        const bench = { id: 'press', name: 'Жим лёжа', aliases: [], source: 'base' }
+        const squat = { id: 'squat', name: 'Присед', aliases: [], source: 'base' }
+        const item = { id: 'p', exercise_id: bench.id, name: bench.name, result_type: 'weight_reps', planned_sets: 3,
+          position: 0, self: false, block_note: '', plan_text: '', superset: null, pct: 80 }
+        const planned = { ...workout('Силовая'), completed_at: null, workout_items: [item] }
+        let recorded = false
+        let sent
+        const page = await visit(browser, plan, async (endpoint, _, req) => {
+          if (endpoint === 'workouts') return { json: [planned] }
+          if (endpoint === 'exercises') { await delay.wait; return { json: [bench, squat] } }
+          if (endpoint === 'set_results' && recorded) return { json: [{ item_id: item.id, set_no: 1, weight: 70, reps: 4, done: true }] }
+          if (endpoint === 'rpc/save_workout') { sent = req.postDataJSON(); return { json: planned.id } }
+        })
+        try {
+          const edit = () => page.getByRole('button', { name: /Силовая/ }).first().click()
+          await edit()
+          await page.getByRole('button', { name: '+ Упражнение' }).click()
+          await page.getByRole('searchbox').fill('Жим лёжа')
+          await page.getByText('Загружаю базу упражнений…').waitFor()
+          assert.equal(await page.getByRole('button', { name: /Новое упражнение/ }).count(), 0)
+          const save = page.getByRole('button', { name: 'Сохранить', exact: true })
+          assert.equal(await save.isDisabled(), true)
+          delay.release()
+          await page.getByRole('button', { name: bench.name, exact: true }).waitFor()
+          await page.getByRole('button', { name: 'Отмена', exact: true }).click()
+          const name = page.getByRole('textbox', { name: 'Название упражнения' })
+          const type = page.getByLabel('Тип результата')
+          await name.fill('Присед')
+          await type.selectOption('time')
+          recorded = true
+          await page.reload()
+          await edit()
+          await page.getByRole('button', { name: 'Восстановить', exact: true }).click()
+          assert.equal(await name.inputValue(), 'Жим лёжа')
+          assert.equal(await type.isDisabled(), true)
+          await save.click()
+          await save.waitFor({ state: 'detached' })
+          assert.equal(sent.items[0].exercise_id, bench.id)
+          assert.equal(sent.items[0].result_type, 'weight_reps')
+        } finally { delay.release(); await page.context().close() }
+      })
+
+      await suite.test('тренер назначает упражнения из базы, по названию и из истории, атлет видит свои рекорды', async () => {
+        const date = new Date().toLocaleDateString('sv-SE')
+        const bench = { id: 'bench', name: 'Жим лёжа', aliases: [], source: 'base', video_url: null }
+        const last = { name: 'Шаги на тумбу', exercise_id: null, plan_text: 'С гантелями', result_type: 'reps',
+          planned_sets: 2, self: true, workouts: { athlete_id: a, date: monday } }
+        const catalog = [bench]
+        const results = new Map()
+        let session
+        const page = await visit(browser, plan, (endpoint, _, req) => {
+          if (endpoint === 'exercises') {
+            if (req.method() === 'POST') catalog.push({ ...req.postDataJSON(), aliases: [] })
+            return { json: catalog }
+          }
+          if (endpoint === 'workout_items') return { json: [last] }
+          if (endpoint === 'rpc/save_workout') {
+            session = req.postDataJSON()
+            return { json: session.w.id }
+          }
+        })
+        try {
+          await openEditor(page)
+          const search = async (text) => {
+            await page.getByRole('button', { name: '+ Упражнение', exact: true }).click()
+            await page.getByRole('searchbox', { name: 'Название упражнения' }).fill(text)
+          }
+          await search('жим  лежа')
+          await page.getByRole('button', { name: bench.name, exact: true }).click()
+          await page.getByLabel('% от 1ПМ').pressSequentially('72,5')
+          await page.getByLabel('% от 1ПМ').blur()
+          assert.equal(await page.getByLabel('% от 1ПМ').inputValue(), '72,5')
+          await search('Шаги')
+          await page.getByRole('button', { name: /Шаги на тумбу/ }).click()
+          await search('Стойка у стены')
+          await page.getByRole('button', { name: 'Только в тренировку' }).click()
+          await page.getByLabel('Тип результата').nth(2).selectOption('time')
+          await search('Специальный присед')
+          await page.getByRole('button', { name: /Новое упражнение/ }).click()
+          await page.getByLabel('Тип результата').nth(3).selectOption('weight')
+          await page.getByRole('button', { name: '+ Комплекс', exact: true }).click()
+          await page.getByRole('button', { name: 'Сохранить', exact: true }).click()
+          await page.getByPlaceholder('Название тренировки').waitFor({ state: 'detached' })
+          assert.equal(catalog.length, 2)
+          assert.equal(catalog[1].source, 'coach')
+          assert.deepEqual(session.items.map((i) => i.exercise_id), ['bench', null, null, catalog[1].id, null])
+          assert.deepEqual(session.items.map((i) => i.result_type), ['weight_reps', 'reps', 'time', 'weight', 'time'])
+          assert.equal(session.items[0].pct, 72.5)
+          assert.equal(session.items[1].planned_sets, 2)
+          await openEditor(page)
+          await search('специальный присед')
+          await page.getByRole('button', { name: catalog[1].name, exact: true }).waitFor()
+          assert.equal(await page.getByRole('button', { name: /Новое упражнение/ }).count(), 0)
+        } finally { await page.context().close() }
+
+        const athlete = await visit(browser, '#/today/' + date, (endpoint, url, req) => {
+          if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+          if (endpoint === 'workouts') return { json: [{ ...session.w, date, self: false, workout_items: session.items }] }
+          if (endpoint === 'exercises') return { json: url.searchParams.has('lower_is_better') ? [] : catalog }
+          if (endpoint === 'set_results') {
+            if (req.method() === 'POST') {
+              const row = req.postDataJSON()
+              results.set(row.item_id, row)
+              return { status: 201 }
+            }
+            return { json: [...results.values()].map((row) => ({ ...row,
+              workout_items: { ...session.items.find((i) => i.id === row.item_id), workouts: { date } },
+            })) }
+          }
+        }, true)
+        try {
+          const card = (name) => athlete.locator('.task').filter({ hasText: name })
+          const record = async (name, label, value) => {
+            const field = card(name).getByLabel(label + ', подход 1', { exact: true })
+            await field.fill(value)
+            const sent = athlete.waitForResponse((r) => r.url().includes('/set_results') && r.request().method() === 'POST')
+            await field.press('Enter')
+            await sent
+            await athlete.getByText('✓ отправлено', { exact: true }).waitFor()
+          }
+          await record('Шаги на тумбу', 'повт', '16')
+          await record('Стойка у стены', 'Секунды', '42')
+          await record('Специальный присед', 'кг', '84,5')
+          await record('Комплекс', 'Секунды', '25')
+          await athlete.getByRole('link', { name: 'Прогресс', exact: true }).click()
+          await athlete.reload()
+          await athlete.getByRole('button', { name: 'Рекорды', exact: true }).click()
+          for (const [name, value] of [['Шаги на тумбу', '16 повт'], ['Стойка у стены', '0:42'], ['Специальный присед', '84,5 кг']]) {
+            await athlete.locator('.card').filter({ hasText: name }).getByText(value, { exact: false }).waitFor()
+          }
+          assert.equal(await athlete.locator('.card').filter({ hasText: 'Комплекс' }).count(), 0)
+        } finally { await athlete.context().close() }
       })
 
       await suite.test('из плана можно повторить отправку комментария без повторного ввода', async () => {
@@ -554,6 +691,167 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
         } finally { await page.context().close() }
       })
 
+      await suite.test('отказ сервера не стирает подход, повтор сохраняет результат и снятие галочки не придумывает повторы', async () => {
+        const date = new Date().toLocaleDateString('sv-SE')
+        const item = { id: 'deadlift', name: 'Становая тяга', position: 0, exercise_id: 'lift', result_type: 'weight_reps',
+          planned_sets: 2, plan_text: '', self: false, video_url: null, superset: null, block_note: '' }
+        const saved = new Map([[1, { item_id: item.id, set_no: 1, weight: 100, reps: 5, done: true }],
+          [2, { item_id: item.id, set_no: 2, weight: 90, reps: null, done: true }]])
+        const writes = []
+        const page = await visit(browser, '#/today/' + date, (endpoint, _, req) => {
+          if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+          if (endpoint === 'workouts') return { json: [{ ...workout('Тяга', coach), date, workout_items: [item] }] }
+          if (endpoint === 'set_results') {
+            if (req.method() === 'POST') {
+              const row = req.postDataJSON()
+              writes.push(row)
+              if (writes.length === 1 || writes.length === 4 || (writes.length >= 5 && writes.length <= 7)) return failure
+              saved.set(row.set_no, row)
+              return { status: 201 }
+            }
+            return { json: [...saved.values()].map((row) => ({ ...row, workout_items: { ...item, workouts: { date } } })) }
+          }
+        }, true)
+        try {
+          const weight = page.getByLabel('кг, подход 2', { exact: true })
+          await weight.fill('100..')
+          await weight.press('Enter')
+          await page.getByText(/Проверьте число/).waitFor()
+          assert.equal(writes.length, 0)
+          await weight.fill('92,5')
+          await weight.press('Enter')
+          const retry = page.getByRole('button', { name: 'Повторить отправку' })
+          await retry.waitFor()
+          await page.reload()
+          await retry.waitFor()
+          assert.equal(await weight.inputValue(), '92,5')
+          assert.equal(await page.getByText('✓ отправлено', { exact: true }).count(), 0)
+          await retry.click()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(saved.get(2).weight, 92.5)
+          const sent = page.waitForResponse((r) => r.url().includes('/set_results') && r.request().method() === 'POST')
+          await page.getByRole('button', { name: 'Подход 2 выполнен', exact: true }).click()
+          await sent
+          assert.equal(saved.get(2).done, false)
+          assert.equal(saved.get(2).reps, null)
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          await weight.fill('96')
+          await weight.press('Enter')
+          await retry.waitFor()
+          // Пока пользователь решал, повторить ли отправку, на другом устройстве сохранили новый результат.
+          saved.set(2, { ...saved.get(2), weight: 99 })
+          await retry.click()
+          await retry.waitFor({ state: 'detached' })
+          assert.equal(await weight.inputValue(), '99')
+          assert.equal(writes.length, 4)
+          await page.getByRole('alert').filter({ hasText: '96 кг' }).waitFor()
+          page.once('dialog', (dialog) => dialog.accept())
+          await page.getByRole('button', { name: 'Убрать местную копию' }).click()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(await weight.inputValue(), '99')
+          await page.context().setOffline(true)
+          await weight.fill('85')
+          await weight.press('Enter')
+          const reps = page.getByLabel('повт, подход 2', { exact: true })
+          await reps.fill('6')
+          await reps.press('Enter')
+          await page.getByRole('button', { name: 'Подход 2 выполнен', exact: true }).click()
+          await page.context().setOffline(false)
+          await retry.waitFor()
+          assert.equal(await weight.inputValue(), '85')
+          assert.equal(await reps.inputValue(), '6')
+          await retry.click()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(saved.get(2).weight, 85)
+          assert.equal(saved.get(2).reps, 6)
+          assert.equal(saved.get(2).done, true)
+        } finally { await page.context().close() }
+      })
+
+      await suite.test('свой таймер на плане тренера не меняет задание, раунды и первый результат', async () => {
+        const date = new Date().toLocaleDateString('sv-SE')
+        const hold = { id: 'hold', name: 'Планка', position: 0, exercise_id: 'static', result_type: 'time',
+          planned_sets: 3, plan_text: 'На локтях', self: false, video_url: null, superset: null, block_note: '' }
+        const circuit = { ...hold, id: 'circuit', name: 'Комплекс · 3 раунда', position: 1, exercise_id: null,
+          planned_sets: 1, result_type: 'reps', timer: { kind: 'tabata', rounds: 3 } }
+        const saved = [{ item_id: hold.id, set_no: 1, time_sec: 40, done: true }]
+        const writes = []
+        const page = await visit(browser, '#/today/' + date, (endpoint, _, req) => {
+          if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+          if (endpoint === 'workouts') return { json: [{ ...workout('Интервалы', coach), date, workout_items: [hold, circuit] }] }
+          if (req.method() !== 'GET' && ['workout_items', 'rpc/save_workout'].includes(endpoint)) writes.push(endpoint)
+          if (endpoint === 'set_results') {
+            if (req.method() === 'POST') { saved.push(req.postDataJSON()); return { status: 201 } }
+            return { json: saved.map((row) => ({ ...row, workout_items: { ...hold, workouts: { date } } })) }
+          }
+        }, true)
+        try {
+          await page.clock.install()
+          const card = (title) => page.locator('.task').filter({ hasText: title })
+          const click = (where, name) => where.getByRole('button', { name, exact: true }).click()
+          const dialog = page.getByRole('dialog')
+          const plank = card(hold.name)
+          const rounds = card(circuit.name)
+          await click(plank, '+ Мой таймер')
+          await page.context().setOffline(true)
+          await plank.getByLabel('Подготовка · секунды').fill('0')
+          await click(plank, 'Сохранить таймер')
+          await click(plank, '▶ Мой таймер')
+          await click(dialog, '▶ Старт')
+          await page.clock.fastForward(5000)
+          await click(dialog, 'Пауза')
+          await page.context().setOffline(false)
+          await page.reload()
+          await click(plank, '▶ Мой таймер')
+          await click(dialog, 'Продолжить')
+          await page.clock.fastForward(2000)
+          await click(dialog, 'Финиш')
+          const target = dialog.getByLabel('Куда записать результат')
+          assert.equal(await target.inputValue(), '2')
+          assert.equal(await target.locator('option[value="1"]').count(), 0)
+          await target.selectOption('3')
+          const sent = page.waitForResponse((r) => r.url().includes('/set_results') && r.request().method() === 'POST')
+          await click(dialog, 'Записать в задание')
+          await sent
+          assert.equal(saved[1].item_id, hold.id)
+          assert.equal(saved[1].set_no, 3)
+          assert.ok(saved[1].time_sec >= 7 && saved[1].time_sec < 12)
+          assert.equal(await plank.getByLabel('Секунды, подход 1').inputValue(), '40')
+          await click(rounds, '+ Мой таймер')
+          await rounds.getByLabel('Раундов', { exact: true }).fill('2')
+          await rounds.getByLabel('Работа · секунды').fill('1')
+          await rounds.getByLabel('Отдых · секунды', { exact: true }).fill('0')
+          await rounds.getByLabel('Подготовка · секунды').fill('0')
+          await click(rounds, 'Сохранить таймер')
+          await page.reload()
+          await click(rounds, '▶ Мой таймер')
+          await click(dialog, '▶ Старт')
+          await page.clock.fastForward(2500)
+          await click(dialog, 'К результатам')
+          assert.equal(await rounds.locator('.set-row').count(), 3)
+          await click(rounds, 'Изменить таймер')
+          await click(rounds, 'Удалить таймер')
+          await page.reload()
+          await click(rounds, '▶ Таймер')
+          await dialog.getByText(/Табата 20\/10 × 3/).waitFor()
+          await click(dialog, 'Закрыть таймер')
+          assert.equal(await rounds.getByRole('button', { name: '▶ Мой таймер' }).count(), 0)
+          assert.equal(await plank.getByRole('button', { name: '▶ Мой таймер' }).count(), 1)
+          await click(plank, '▶ Мой таймер')
+          await click(dialog, '▶ Старт')
+          await page.clock.fastForward(2500)
+          await click(dialog, 'Финиш')
+          await click(dialog, 'Закрыть таймер')
+          hold.exercise_id = 'run'
+          hold.name = 'Бег'
+          await page.reload()
+          await click(card('Бег'), '▶ Мой таймер')
+          await dialog.getByRole('button', { name: '▶ Старт' }).waitFor()
+          assert.equal(saved.length, 2)
+          assert.deepEqual(writes, [])
+        } finally { await page.context().close() }
+      })
+
       await suite.test('свободный таймер удерживает экран во время работы и снимает удержание на паузе', async () => {
         const currentDate = new Date().toLocaleDateString('sv-SE')
         const page = await visit(browser, '#/today/' + currentDate, (endpoint) =>
@@ -694,7 +992,7 @@ test('подсказка веса и повторов берёт лучший 1�
       if (endpoint === 'set_results') {
         if (req.method() === 'POST') {
           const r = req.postDataJSON()
-          saved.set(r.set_no, set(r.item_id, r.set_no, r.weight, r.reps, date))
+          saved.set(r.set_no, { ...set(r.item_id, r.set_no, r.weight, r.reps, date), done: r.done })
           return { status: 201 }
         }
         if (url.searchParams.get('offset') === '500') {
@@ -719,6 +1017,30 @@ test('подсказка веса и повторов берёт лучший 1�
       await page.getByRole('button', { name: 'Подход 2 выполнен', exact: true }).click()
       assert.equal((await posted).postDataJSON().reps, 8)
     } finally { await page.close() }
+  } finally { await browser.close() }
+})
+
+test('выбранная будущая неделя подгружается отдельно от периода по умолчанию', async () => {
+  const browser = await chromium.launch()
+  try {
+    const now = new Date()
+    const date = now.toLocaleDateString('sv-SE')
+    now.setDate(now.getDate() + 21)
+    const future = now.toLocaleDateString('sv-SE')
+    const page = await visit(browser, '#/today/' + date, (endpoint, url) => {
+      if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+      if (endpoint === 'workouts') {
+        const range = url.searchParams.get('or')?.matchAll(/date.gte.([\d-]+),date.lte.([\d-]+)/g)
+        const hit = [...range ?? []].some(([, start, end]) => start <= future && future <= end)
+        return { json: hit ? [{ ...workout('План через три недели', coach), date: future }] : [] }
+      }
+    }, true)
+    await page.getByText(/Отдых — тренировок/).waitFor()
+    await page.context().setOffline(true)
+    for (let n = 0; n < 3; n++) await page.getByLabel('Следующая неделя').click()
+    await page.getByText(/Эта неделя ещё не загружена/).waitFor()
+    await page.context().setOffline(false)
+    await page.getByText('План через три недели', { exact: true }).waitFor()
   } finally { await browser.close() }
 })
 
