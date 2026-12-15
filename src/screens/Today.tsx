@@ -3,14 +3,18 @@ import { createCatalogExercise, supabase, type Profile } from '../supabase'
 import { exactExercise, searchExercises, type Exercise } from '../search'
 import { loadExercises } from './Exercises'
 import { WorkoutView, progress } from './WorkoutView'
-import { OfflineStore, type ItemEdit } from '../lib/offline'
+import { OfflineStore, type ItemEdit, type SetResult } from '../lib/offline'
 import { prepareVideo, putBlob } from '../lib/videoUpload'
 import { Timer } from './Timer'
+import { PersonalTimer } from './PersonalTimer'
+import { personalTimerId } from '../lib/personalTimer'
+import { timerTarget } from '../lib/timerResult'
+import { exerciseKey, hasSetResult } from '../lib/progress'
 import { TimerFields } from './TimerFields'
 import { defaultTimer, type TimerCfg } from '../lib/timer'
 import type { WorkoutItem } from '../lib/workout'
 import { addDays, dayShort, fmtDay, mondayOf, parseIso, today, weekDays } from '../lib/dates'
-import { fmtNum } from '../lib/format'
+import { fmtNum, fmtTime } from '../lib/format'
 import { COMPLEX_RESULTS, MAX_RESULT_ROWS, RESULT_TYPES, complexName, complexPerRound, complexRounds, complexTimerRounds, complexTitle, isComplex, type ResultType, type Workout } from '../lib/workout'
 
 const stores = new Map<string, OfflineStore>()
@@ -21,21 +25,30 @@ export const storeFor = (userId: string) => {
 
 const STATUS = { synced: '✓ отправлено', pending: 'отправляется…', offline: '● без сети — сохранится позже' }
 
+function describeSet(r: SetResult) {
+  return [
+    r.weight != null && fmtNum(r.weight) + ' кг', r.reps != null && r.reps + ' повт.',
+    r.time_sec != null && fmtTime(r.time_sec), r.meters != null && fmtNum(r.meters) + ' м',
+    r.calories != null && fmtNum(r.calories) + ' ккал', r.rounds != null && r.rounds + ' кр.',
+    r.hr != null && r.hr + ' уд/мин', r.done && '✓',
+  ].filter(Boolean).join(' · ') || 'снята отметка'
+}
+
 /** «Тренировки» атлета: день списком, ввод подходов, свои упражнения и тренировки. Работает без сети. */
 export function Today({ profile, date: routeDate }: { profile: Profile; date?: string }) {
   const store = storeFor(profile.id)
   const data = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const [exercises, setExercises] = useState<Exercise[]>([])
   const [coachName, setCoachName] = useState('Тренер')
-  const [timer, setTimer] = useState<WorkoutItem | null>(null)
+  const [timer, setTimer] = useState<{ item: WorkoutItem; cfg: TimerCfg; id: string } | null>(null)
   const [freeTimer, setFreeTimer] = useState<'setup' | 'running' | null>(null)
   const [freeConfig, setFreeConfig] = useState<TimerCfg | null>(() => defaultTimer('fortime'))
   const [editId, setEditId] = useState<string | null>(null)
   const date = routeDate ?? today()
   const go = (d: string) => { location.hash = `#/today/${d}` }
 
+  useEffect(() => { store.showWeek(date) }, [store, date])
   useEffect(() => {
-    store.flush()
     loadExercises().then(setExercises, () => {})
     supabase.rpc('my_coach_id').then(({ data: id }) => id && supabase.from('profiles').select('name').eq('id', id).single()
       .then(({ data: c }) => c?.name && setCoachName(c.name)))
@@ -44,7 +57,12 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
   }, [store])
 
   const day = data.workouts.filter((w) => w.date === date)
+  const loaded = data.loaded && ((date >= data.loaded.from && date <= data.loaded.to) || data.loaded.week === mondayOf(date))
+  const failed = store.failedSets
   const editable = date >= addDays(today(), -7)  // правка своих результатов — 7 дней назад
+  const active = timer && day.flatMap((w) => w.workout_items ?? []).find((i) => i.id === timer.item.id)
+  const target = active && editable && active.result_type === timer.item.result_type && exerciseKey(active) === exerciseKey(timer.item)
+    ? timerTarget(active, timer.cfg, data.results) : null
   const names = { [profile.id]: profile.name, ...Object.fromEntries(data.comments.filter((c) => c.author_id !== profile.id).map((c) => [c.author_id, coachName])) }
 
   const addOwnWorkout = (id: string, title: string, prescription: string, items: OwnItem[]) => store.do(
@@ -74,26 +92,47 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
           )
         })}
       </nav>
-      <p className={'sync ' + store.status}>{STATUS[store.status]}{store.lastError && ` · ошибка: ${store.lastError}`}</p>
+      {store.storageError && <p className="error" role="alert">Не удалось сохранить данные на устройстве. Освободите место и не закрывайте приложение до отправки.</p>}
+      {store.loadError && <p className="error" role="alert">Не удалось обновить тренировку. <button className="link-btn" onClick={() => store.flush()}>Повторить загрузку</button></p>}
+      {failed.map(({ op, canRetry }) => <div key={op.row.item_id + ':' + op.row.set_no} className="error" role="alert">
+        <b>Сервер не принял подход {op.row.set_no}</b>
+        <div>{op.origin && fmtDay(op.origin.date) + ' · ' + op.origin.name + ' · '}{describeSet(op.row)}</div>
+        {canRetry
+          ? <button className="btn small secondary" disabled={store.status === 'offline'} onClick={() => store.retryResult(op)}>Повторить отправку</button>
+          : <small>Проверьте тренировку за этот день. Результат мог измениться или стать недоступным для записи.</small>}
+        <button className="link-btn" onClick={() => {
+          if (confirm('Удалить неотправленную правку с устройства? Запись на сервере останется прежней.')) store.discardResult(op)
+        }}>Убрать местную копию</button>
+      </div>)}
+      {store.lastError && <p className="error" role="alert">Ошибка отправки. {store.lastError} <button type="button" className="link-btn" onClick={() => store.dismissError()}>Закрыть</button></p>}
+      {(!store.lastError && !failed.length && !store.loadError || store.status !== 'synced') &&
+        <p className={'sync ' + store.status}>{STATUS[store.status]}</p>}
       {date !== today() && <button className="link-btn" onClick={() => go(today())}>← к сегодняшнему дню</button>}
 
       <button className="btn small secondary" onClick={() => setFreeTimer('setup')}>Свободный таймер</button>
-      {!data.syncedAt && !day.length && <p className="muted">Загрузка…</p>}
-      {data.syncedAt && !day.length && <p className="muted">Отдых — тренировок на этот день нет.</p>}
+      {!store.loadError && !day.length && <p className="muted">{loaded ? 'Отдых — тренировок на этот день нет.'
+        : store.status === 'offline' ? 'Эта неделя ещё не загружена на устройство.' : 'Загрузка…'}</p>}
 
       {day.map((w) => (
         <div key={w.id}>
           <WorkoutView workout={w} results={data.results} comments={data.comments} history={data.history}
             me={profile.id} names={names} editable={editable} maxes={data.records ?? []}
             gym={{ bar: profile.bar ?? 20, plates: profile.plates ?? [25, 20, 15, 10, 5, 2.5, 1.25] }}
-            extra={(item) => item.timer?.kind && editable && <button className="btn small" onClick={() => setTimer(item)}>▶ Таймер</button>}
+            extra={(item) => {
+              if (!editable) return null
+              const open = (cfg: TimerCfg, personal = false) => setTimer({
+                item, cfg, id: personal ? personalTimerId(profile.id, item.id) : item.id,
+              })
+              if (item.self) return item.timer?.kind && <button className="btn small" onClick={() => open(item.timer!)}>▶ Таймер</button>
+              return <PersonalTimer key={personalTimerId(profile.id, item.id)} athleteId={profile.id} item={item} onOpen={open} />
+            }}
             onMax={(item, weight) => store.do({ t: 'record', row: { id: crypto.randomUUID(), athlete_id: profile.id, exercise_id: item.exercise_id, name: item.name, weight, reps: 1 } })}
             onSet={(row) => store.do({ t: 'set', row, at: new Date().toISOString() })}
             onEdit={(item) => setEditId(item.id)}
             onReorder={(item_ids) => store.do({ t: 'reorder_items', workout_id: w.id, item_ids })}
             itemEditor={(item) => item.id === editId && <OwnItemEditor key={item.id} item={item}
               mode={isComplex(item) ? 'complex' : 'exercise'}
-              hasResults={data.results.some((r) => r.item_id === item.id)}
+              hasResults={data.results.some((r) => r.item_id === item.id && hasSetResult(r))}
               exercises={exercises} source={profile.role} onCatalog={rememberExercise}
               onSave={(patch) => { store.do({ t: 'edit_item', id: item.id, workout_id: w.id, patch }); setEditId(null) }}
               onClose={() => setEditId(null)} />}
@@ -130,14 +169,21 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
         <button className="btn secondary" onClick={() => setFreeTimer(null)}>Отмена</button>
       </section>}
       {freeTimer === 'running' && freeConfig && <Timer id="free" cfg={freeConfig} title="Таймер" onClose={() => setFreeTimer(null)} />}
-      {timer?.timer && (
-        <Timer id={timer.id} cfg={timer.timer} title={timer.name} task={[timer.block_note, timer.plan_text].filter(Boolean).join('\n\n')} onClose={() => setTimer(null)}
-          manualResult={isComplex(timer) && timer.result_type !== 'check' && timer.result_type !== 'time' && !(timer.result_type === 'rounds' && timer.timer.kind === 'amrap')}
-          onResult={(r) => store.do({ t: 'set', row: {
-            ...data.results.find((x) => x.item_id === timer.id && x.set_no === 1), item_id: timer.id, set_no: 1, done: r.done,
-            ...(timer.result_type === 'rounds' && r.rounds !== undefined ? { rounds: r.rounds } : {}),
-            ...(timer.result_type === 'time' && (isComplex(timer) || timer.timer?.kind === 'fortime') && r.time_sec !== undefined ? { time_sec: r.time_sec } : {}),
-          } })} />
+      {timer && (
+        <Timer key={timer.id} id={timer.id} cfg={timer.cfg} title={timer.item.name}
+          exercise={JSON.stringify([exerciseKey(timer.item), timer.item.result_type])}
+          task={[timer.item.block_note, timer.item.plan_text].filter(Boolean).join('\n\n')} onClose={() => setTimer(null)}
+          availableSets={target?.field === 'done' ? undefined : target?.available}
+          onResult={({ set_no, time_sec, rounds }) => {
+            if (!target?.available.includes(set_no)) return
+            const item_id = timer.item.id
+            const previous = data.results.find((x) => x.item_id === item_id && x.set_no === set_no)
+            store.do({ t: 'set', at: new Date().toISOString(), row: {
+              ...previous, item_id, set_no, done: true,
+              ...(target.field === 'rounds' ? { rounds } : target.field === 'time_sec' ? { time_sec } : {}),
+            } })
+          }}
+          manualResult={!target?.available.length} />
       )}
     </>
   )

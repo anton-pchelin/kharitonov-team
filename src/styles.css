@@ -126,10 +126,21 @@ main:has(.week) { max-width: 1200px; }
 .item.superset { border-left: 6px solid var(--primary); }
 .item-head { display: flex; align-items: center; gap: 8px; }
 .item-label { min-width: 28px; }
-.item-name { flex: 1; font-weight: 700; }
+.item-name { flex: 1; min-width: 0; font-weight: 700; }
+@media (max-width: 540px) {
+  .item-head { flex-wrap: wrap; }
+  .item-head .menu { margin-left: auto; }
+  .item-head .item-name { order: 1; flex-basis: 100%; }
+}
 /* текст задания: сразу на 6 строк и растёт вместе с текстом, без прокрутки внутри поля */
 .workout-fields { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
-.editor > .workout-fields { display: grid; gap: 10px; }
+.editor > .workout-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.add-types { margin: 0; flex-wrap: wrap; }
+.add-types > .btn { flex: 1 1 122px; margin: 0; padding-inline: 8px; }
+.add-item .suggest button { min-height: 48px; overflow-wrap: anywhere; }
+.item > .row { flex-wrap: wrap; align-items: center; }
+.item > .row select { flex-basis: 185px; min-width: 0; }
+.exercise-result { justify-content: space-between; }
 .plan-text { min-height: 9em; field-sizing: content; resize: vertical; }
 .handle { touch-action: none; cursor: grab; min-width: 36px; min-height: 44px; border: 0; background: none; color: var(--muted); font-size: 1.1rem; }
 .block-note { font-weight: 600; }
@@ -161,7 +172,7 @@ main:has(.week) { max-width: 1200px; }
 .task-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .task-head .handle { min-width: 44px; }
 .moving-task { position: relative; z-index: 1; }
-.task-name { flex: 1; }
+.task-name { flex: 1; overflow-wrap: anywhere; }
 .row-wrap { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
 .set-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 12px; }
 .set-row.done { background: var(--done-bg); }
@@ -182,10 +193,20 @@ main:has(.week) { max-width: 1200px; }
 .comment.mine { background: var(--done-bg); }
 .comment-form { gap: 6px; }
 .own-form { display: flex; flex-direction: column; gap: 8px; }
-.timer-fields, .timer-options { display: grid; gap: 8px; }
+.personal-timer { flex: 1 1 100%; min-width: 0; }
+.personal-timer-form { padding-block: 10px; border-block: 1px solid var(--line); }
+.personal-timer-actions { gap: 4px 10px; }
+.personal-timer-actions button { min-height: 48px; }
+.personal-timer-actions .btn { padding-inline: 12px; }
+.error .link-btn { color: inherit; text-decoration: underline; }
+.personal-timer-label { display: block; margin-top: 4px; }
+.timer-fields, .timer-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .timer-options .row { flex-wrap: wrap; }
-.timer-options input[type=number] { width: 6rem; }
-.timer-options label { display: grid; gap: 4px; }
+.timer-options input[type=number] { width: 100%; min-width: 0; }
+.timer-options label { display: grid; align-content: space-between; gap: 4px; min-width: 0; }
+.timer-options .row > label { flex: 1 1 96px; }
+.timer-options .row > .link-btn { flex: none; align-self: flex-end; min-height: 48px; }
+.timer-options select { min-width: 0; }
 .timer-options label.switch { display: flex; }
 .workout-item-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .tag-done { background: var(--primary); color: var(--on-primary); }
@@ -236,7 +257,7 @@ label.btn { display: flex; align-items: center; justify-content: center; color: 
 .pct-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-radius: 12px; }
 .pct-ask input { width: 90px; min-height: 40px; }
 .pct-input { flex-direction: row; align-items: center; gap: 4px; flex: 0 0 auto !important; }
-.pct-input input { width: 64px; min-height: 44px; text-align: center; }
+.pct-input input { width: 72px; min-height: 44px; padding-inline: 6px; text-align: center; }
 .link-row { width: 100%; padding: 4px 0; background: none; border: 0; font: inherit; color: inherit; cursor: pointer; }
 
 /* Этап 7: видео и лента */
@@ -252,7 +273,8 @@ label.btn { display: flex; align-items: center; justify-content: center; color: 
 .timer-face { flex: 1; min-height: 240px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border-radius: var(--radius); background: var(--card); border: 1px solid var(--line); }
 .timer-face.work { background: var(--done-bg); }
 .timer-face.rest { background: var(--secondary); color: var(--on-secondary); }
-.timer-big { font-size: clamp(4rem, 22vw, 9rem); font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+.timer-big { font-size: clamp(3rem, 20vw, 9rem); font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+.timer .row-between b { overflow-wrap: anywhere; }
 .timer-phase { font-size: 1.4rem; font-weight: 700; }
 .timer-rounds { text-align: center; font-size: 1.3rem; margin: 0; }
 .timer-btn { min-height: 72px; font-size: 1.4rem; }
@@ -376,7 +398,8 @@ label.btn { display: flex; align-items: center; justify-content: center; color: 
 
 /* задание на экране таймера: «под цифрами» листается внутри карточки, «по кнопке» — шторка поверх */
 .timer-task { max-height: 34vh; overflow-y: auto; flex: none; }
-.timer-face.large .timer-big { font-size: clamp(5rem, 30vw, 12rem); }
+.timer-face.large .timer-big { font-size: clamp(4rem, 27vw, 12rem); }
+.timer .timer-face .timer-big.hours { font-size: clamp(2.4rem, 15vw, 8rem); }
 .timer-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 51; max-height: 70vh; overflow-y: auto; margin: 0; padding: 16px 16px calc(env(safe-area-inset-bottom) + 16px); border-radius: var(--radius) var(--radius) 0 0; box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 8px; }
 .cardio-line { display: block; padding: 0 6px 2px 40px; color: var(--muted); }
 .set-field input.bad { outline: 2px solid #E5484D; }  /* красный, как .danger: и в светлой, и в тёмной теме */

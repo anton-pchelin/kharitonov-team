@@ -74,7 +74,7 @@ function ProgramList() {
 function ProgramEditor({ id, coachId }: { id: string; coachId: string }) {
   const [program, setProgram] = useState<Program | null>(null)
   const [days, setDays] = useState<PW[]>([])
-  const [exercises, setExercises] = useState<Exercise[]>([])
+  const [exercises, setExercises] = useState<Exercise[] | null>(null)
   const [editing, setEditing] = useState<{ week: number; day: number; pw: PW | null } | null>(null)
   const [failure, setFailure] = useState<{ cause: unknown } | null>(null)
   const request = useRef(0)
@@ -96,7 +96,7 @@ function ProgramEditor({ id, coachId }: { id: string; coachId: string }) {
   }, [id])
   useEffect(() => {
     load()
-    loadExercises().then(setExercises, () => {})
+    loadExercises().then(setExercises, () => setExercises([]))
     return () => { request.current++ }
   }, [load])
   if (failure) return <><a href="#/programs" className="back">← Программы</a>
@@ -160,6 +160,7 @@ function ProgramEditor({ id, coachId }: { id: string; coachId: string }) {
         <WorkoutEditor key={`${editing.week}-${editing.day}-${editing.pw?.id ?? 'new'}`}
           heading={`${program.name}: неделя ${editing.week}, ${DAY_SHORT[editing.day]}`}
           workout={null} template={editing.pw ?? undefined} exercises={exercises}
+          onCatalog={(exercise) => setExercises((list) => [exercise, ...(list ?? [])])}
           draftScope={[coachId, 'program', id, editing.week, editing.day, editing.pw?.id ?? 'new']}
           existingId={editing.pw?.id} save={save(editing.week, editing.day)}
           onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load() }} />

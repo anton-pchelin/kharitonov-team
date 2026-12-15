@@ -3,7 +3,7 @@ import { createTimer, prepSeconds, readTimerSettings, timerLabel, type Cue, type
 import { fmtTime } from '../lib/format'
 import { Markup } from '../lib/markup'
 
-type Saved = { start: number; rounds: number; finish?: number; pausedAt?: number; config?: string }
+type Saved = { start: number; rounds: number; finish?: number; pausedAt?: number; config?: string; exercise?: string }
 
 /** Насыщенный (прямоугольный) тон: в браузере громче системной громкости не сделать, поэтому не тихий синус. */
 function tone(ctx: AudioContext | null, volume: number, freq: number, dur: number, delay = 0) {
@@ -45,10 +45,12 @@ export function playCue(cue: Cue, s: TimerSettings, ctx: AudioContext | null) {
 }
 
 /** Большой экран таймера. Старт хранится в телефоне — после блокировки или перезапуска время верное. */
-export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResult = false }: {
+export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResult = false, availableSets, exercise }: {
   id: string; cfg: TimerCfg; title: string; task?: string; onClose: () => void
-  onResult?: (r: { rounds?: number; time_sec?: number; done: boolean }) => void
+  exercise?: string
+  onResult?: (r: { set_no: number; rounds: number; time_sec: number }) => void
   manualResult?: boolean
+  availableSets?: number[]
 }) {
   const key = `timer:${id}`
   const clock = useMemo(() => createTimer(cfg), [cfg])
@@ -56,7 +58,7 @@ export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResu
   const read = (): Saved | null => {
     try {
       const state: Saved | null = JSON.parse(localStorage.getItem(key) ?? 'null')
-      return state && (!state.config || state.config === config) ? state : null
+      return state && Number.isFinite(state.start) && (!state.exercise || state.exercise === exercise) && state.config === config ? state : null
     } catch { return null }
   }
   const [saved, setSaved] = useState<Saved | null>(() => onResult ? read() : null)
@@ -67,13 +69,19 @@ export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResu
   const settings = useMemo(readTimerSettings, [])
   const cues = useMemo(() => clock.cues(settings), [clock, settings])
   const [sheet, setSheet] = useState(false)
+  const [chosenSet, setChosenSet] = useState<number>()
+  const setNo = chosenSet && availableSets?.includes(chosenSet) ? chosenSet : availableSets?.[0] ?? 1
+  const [storageError, setStorageError] = useState(false)
   const [screenMaySleep, setScreenMaySleep] = useState(false)
 
   const save = (s: Saved | null) => {
     setSaved(s)
     if (!onResult) return
-    if (s) localStorage.setItem(key, JSON.stringify(s))
-    else localStorage.removeItem(key)
+    try {
+      if (s) localStorage.setItem(key, JSON.stringify(s))
+      else localStorage.removeItem(key)
+      setStorageError(false)
+    } catch { setStorageError(true) }
   }
 
   useEffect(() => {
@@ -84,6 +92,11 @@ export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResu
   const st: TimerState | null = saved ? clock.state((saved.finish ?? saved.pausedAt ?? now) - saved.start) : null
   const done = !!saved?.finish || st?.phase === 'done'
   const running = !!saved && !saved.pausedAt && !done
+  const legacy = !!saved && !!exercise && !saved.exercise
+  const manual = manualResult || legacy
+  const displayTime = fmtTime(st
+    ? Math.max(0, Math.round(done || cfg.kind === 'fortime' ? st.elapsed : st.left))
+    : cfg.kind === 'fortime' ? 0 : clock.state(1000 * prepSeconds(cfg)).left)
 
   useEffect(() => {
     if (!running) return
@@ -150,13 +163,12 @@ export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResu
     last.current = ''
     const start = Date.now()
     setNow(start)
-    save({ start, rounds: 0, config })
+    save({ start, rounds: 0, config, exercise })
   }
   const result = () => {
     if (!saved || !st) return
-    if (!manualResult) onResult?.({
-      ...(cfg.kind === 'amrap' ? { rounds: saved.rounds } : {}),
-      time_sec: Math.round(st.elapsed), done: true,
+    if (!manual) onResult?.({
+      set_no: setNo, rounds: saved.rounds, time_sec: Math.round(st.elapsed),
     })
     save(null)
     onClose()
@@ -169,13 +181,15 @@ export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResu
         <button className="back" onClick={onClose} aria-label="Закрыть таймер">✕</button>
       </div>
       {running && screenMaySleep && <small className="muted">Телефон может погасить экран во время таймера</small>}
+      {storageError && <small role="alert">Не удалось сохранить отсчёт на устройстве. Не закрывайте таймер до финиша.</small>}
+      {legacy && <small>Таймер запущен до обновления. После финиша внесите результат вручную.</small>}
       <div className={'timer-face ' + (st?.phase ?? '') + (task && settings.view === 'sheet' ? ' large' : '')}>
-        {!st && <span className="timer-big">{fmtTime(cfg.kind === 'fortime' ? 0 : clock.state(1000 * prepSeconds(cfg)).left)}</span>}
+        {!st && <span className={'timer-big' + (displayTime.length > 5 ? ' hours' : '')}>{displayTime}</span>}
         {st?.phase === 'countdown' && <span className="timer-big">{st.left}</span>}
         {st && st.phase !== 'countdown' && (
           <>
             <span className="timer-phase">{done ? 'Готово' : saved?.pausedAt ? 'Пауза' : st.phase === 'rest' ? 'Отдых' : 'Работа'}</span>
-            <span className="timer-big">{fmtTime(Math.max(0, Math.round(cfg.kind === 'fortime' ? st.elapsed : st.left)))}</span>
+            <span className={'timer-big' + (displayTime.length > 5 ? ' hours' : '')}>{displayTime}</span>
             {!!st.blocks && st.blocks > 1 && <span className="timer-phase">Блок {st.block} из {st.blocks}</span>}
             {st.round > 0 && <span className="timer-phase">Раунд {st.round} из {st.rounds}</span>}
           </>
@@ -203,7 +217,12 @@ export function Timer({ id, cfg, title, task = '', onClose, onResult, manualResu
       }}>{saved.pausedAt ? 'Продолжить' : 'Пауза'}</button>}
       {saved && !done && !audio.current && settings.sound !== 'off' && typeof AudioContext !== 'undefined' &&
         <button className="btn secondary" onClick={enableAudio}>Включить звук</button>}
-      {done && <button className="btn timer-btn" onClick={result}>{manualResult ? 'К результатам' : onResult ? 'Записать в задание' : 'Готово'}</button>}
+      {done && !manual && availableSets && <label>Куда записать результат
+        <select value={setNo} onChange={(e) => setChosenSet(Number(e.target.value))}>
+          {availableSets.map((n) => <option key={n} value={n}>Подход {n}</option>)}
+        </select>
+      </label>}
+      {done && <button className="btn timer-btn" onClick={result}>{manual ? 'К результатам' : onResult ? 'Записать в задание' : 'Готово'}</button>}
       {saved && <button className="btn secondary" onClick={() => { if (confirm('Сбросить таймер?')) save(null) }}>Сбросить</button>}
       {task && settings.view === 'sheet' && (sheet
         ? <div className="timer-sheet card"><button className="btn secondary" onClick={() => setSheet(false)}>▼ Скрыть</button><b>Задание</b><Markup text={task} /></div>

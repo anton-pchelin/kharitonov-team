@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-type Screen = 'Вход' | 'Программа' | 'План' | 'Лента' | 'Редактор тренировки' | 'Настройки' | 'Тренировки'
+type Screen = 'Вход' | 'Программа' | 'План' | 'Лента' | 'Редактор тренировки' | 'Настройки' | 'Тренировки' | 'Прогресс'
 type Operation = 'Загрузка профиля' | 'Загрузка' | 'Сохранение' | 'Добавление упражнения' | 'Отправка комментария' | 'Открытие'
 type Diagnostic = { screen: Screen; operation: Operation; code: string; time: string; online: boolean }
 

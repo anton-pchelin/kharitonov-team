@@ -13,20 +13,23 @@ export type Exercise = {
   default_result_type?: ResultType | null  // кардио-тренажёры — 'cardio'
 }
 
-const norm = (s: string) => s.toLowerCase().replaceAll('ё', 'е').trim().replace(/\s+/g, ' ')
+export const normalizeExerciseName = (s: string) => s.toLowerCase().replaceAll('ё', 'е').trim().replace(/\s+/g, ' ')
 
-export const exactExercise = (list: Exercise[], name: string) => list.find((e) => norm(e.name) === norm(name))
+export const exactExercise = (list: Exercise[], name: string) => {
+  const key = normalizeExerciseName(name)
+  return list.find((e) => normalizeExerciseName(e.name) === key)
+}
 
 /** Каждое слово запроса должно встретиться в названии или в других названиях: «жим лёжа» → «Жим штанги лёжа». */
 export function searchExercises(list: Exercise[], query: string, muscle = '', equipment = ''): Exercise[] {
-  const normalized = norm(query)
+  const normalized = normalizeExerciseName(query)
   const words = normalized.split(' ').filter(Boolean)
   return list.filter((e) => {
     if (muscle && !e.muscles.includes(muscle)) return false
     if (equipment && e.equipment !== equipment) return false
-    const hay = norm([e.name, ...e.aliases].join(' '))
+    const hay = normalizeExerciseName([e.name, ...e.aliases].join(' '))
     return words.every((w) => hay.includes(w))
-  }).sort((a, b) => Number(norm(b.name) === normalized) - Number(norm(a.name) === normalized))
+  }).sort((a, b) => Number(normalizeExerciseName(b.name) === normalized) - Number(normalizeExerciseName(a.name) === normalized))
 }
 
 /** Ссылка на видео — только http(s), чтобы в href не попал javascript: и прочее. */

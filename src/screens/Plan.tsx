@@ -10,6 +10,7 @@ import { addDays, dayShort, fmtShort, mondayOf, today, weekDays } from '../lib/d
 import type { Workout } from '../lib/workout'
 import { loadCardioHistory, type Comment, type PastSet, type SetResult } from '../lib/offline'
 import { WorkoutView, progress } from './WorkoutView'
+import { hasSetResult } from '../lib/progress'
 import { LoadError } from '../lib/diagnostics'
 import { withDeadline } from '../lib/request'
 
@@ -27,7 +28,7 @@ export async function loadMyAthletes(id?: string, signal?: AbortSignal): Promise
 /** Неделя атлета таблицей (7 колонок, на телефоне — список дней) + редактор тренировки под ней. */
 export function Plan({ athleteId, week, open, me }: { athleteId?: string; week?: string; open?: string; me: { id: string; name: string } }) {
   const [athletes, setAthletes] = useState<Athlete[] | null>(null)
-  const [exercises, setExercises] = useState<Exercise[]>([])
+  const [exercises, setExercises] = useState<Exercise[] | null>(null)
   const [failure, setFailure] = useState<{ cause: unknown } | null>(null)
   const monday = mondayOf(week ?? today())
   const athlete = athletes?.find((a) => a.id === athleteId) ?? athletes?.[0]
@@ -59,13 +60,14 @@ export function Plan({ athleteId, week, open, me }: { athleteId?: string; week?:
         </div>
       </div>
       <PlanWeek key={athlete.id + '/' + monday} athlete={athlete} athletes={athletes} monday={monday}
-        open={open} me={me} exercises={exercises} />
+        open={open} me={me} exercises={exercises} onCatalog={(exercise) => setExercises((list) => [exercise, ...(list ?? [])])} />
     </>
   )
 }
 
-function PlanWeek({ athlete, athletes, monday, open, me, exercises }: {
-  athlete: Athlete; athletes: Athlete[]; monday: string; open?: string; me: { id: string; name: string }; exercises: Exercise[]
+function PlanWeek({ athlete, athletes, monday, open, me, exercises, onCatalog }: {
+  athlete: Athlete; athletes: Athlete[]; monday: string; open?: string; me: { id: string; name: string }; exercises: Exercise[] | null
+  onCatalog: (exercise: Exercise) => void
 }) {
   const [workouts, setWorkouts] = useState<Workout[] | null>(null)
   const [editing, setEditing] = useState<{ date: string; workout: Workout | null; template?: Template } | null>(null)
@@ -210,7 +212,7 @@ function PlanWeek({ athlete, athletes, monday, open, me, exercises }: {
         <WorkoutEditor key={(editing.workout?.id ?? 'new') + editing.date}
           athleteId={athlete.id} athleteName={athlete.name} date={editing.date} workout={editing.workout} template={editing.template}
           draftScope={[me.id, 'plan', athlete.id, editing.date, editing.workout?.id ?? 'new']}
-          exercises={exercises} onClose={() => setEditing(null)}
+          exercises={exercises} onCatalog={onCatalog} recordedItems={new Set(results.filter(hasSetResult).map((r) => r.item_id))} onClose={() => setEditing(null)}
           onSaved={() => { setEditing(null); reload() }} />
       )}
     </>
