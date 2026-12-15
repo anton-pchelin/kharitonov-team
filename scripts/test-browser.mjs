@@ -901,6 +901,63 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
         } finally { await page.context().close() }
       })
 
+      await suite.test('анкета подтверждает только запись на сервере и сохраняет поля для повтора', async () => {
+        const writes = []
+        const page = await visit(browser, '#/profile', (endpoint, _, req) => {
+          if (endpoint === 'rpc/my_access') return { json: { coach_id: b, until: null } }
+          if (endpoint === 'profiles' && req.method() === 'PATCH') {
+            writes.push(req.postDataJSON())
+            if (writes.length === 1) return failure
+            return { json: writes.length === 2 ? [] : { id: coach } }
+          }
+        }, true)
+        try {
+          const city = page.getByLabel('Город')
+          await city.fill('Проверка анкеты')
+          const save = page.getByRole('button', { name: 'Сохранить', exact: true })
+          for (let n = 0; n < 2; n++) {
+            await save.click()
+            await page.getByRole('alert').filter({ hasText: /Сохранение анкеты не подтверждено/ }).waitFor()
+            assert.equal(await city.inputValue(), 'Проверка анкеты')
+            assert.equal(await page.getByText('Сохранено ✓', { exact: true }).count(), 0)
+          }
+          await save.click()
+          await page.getByText('Сохранено ✓', { exact: true }).waitFor()
+          assert.equal(writes.length, 3)
+          assert.deepEqual(writes[0], writes[2])
+        } finally { await page.context().close() }
+      })
+
+      await suite.test('новый вопрос после просмотра возвращает тренировку в очередь тренера', async () => {
+        const reviewed_at = '2026-11-23T09:00:00Z'
+        const days = ['До просмотра', 'После просмотра', 'Ответ тренера'].map((title, i) => ({
+          ...workout(title), id: 'day' + i, reviewed_at,
+        }))
+        let reviewed
+        const page = await visit(browser, '#/feed', (endpoint, _, req) => {
+          if (endpoint === 'workouts' && req.method() === 'PATCH') {
+            reviewed = req.postDataJSON().reviewed_at
+            days[1].reviewed_at = reviewed
+            return { status: 201 }
+          }
+          if (endpoint === 'workouts') return { json: days }
+          if (endpoint === 'comments') return { json: [...days.map((w, i) => ({
+            id: 'note' + i, workout_id: w.id, item_id: null, author_id: i === 2 ? coach : a,
+            created_at: i === 0 ? '2026-11-23T11:00:00+03:00' : '2026-11-23T13:00:00+03:00', text: 'Уточнение',
+          })), ...(reviewed ? [{ id: 'later', workout_id: 'day1', item_id: null, author_id: a,
+            created_at: '2026-11-23T13:00:01+03:00', text: 'Ещё один вопрос' }] : [])] }
+        })
+        try {
+          await page.getByRole('button', { name: 'Ждут ответа · 1' }).click()
+          await page.getByRole('button', { name: /После просмотра/ }).waitFor()
+          assert.equal(await page.locator('.feed-card').count(), 1)
+          await page.getByRole('button', { name: /После просмотра/ }).click()
+          await page.getByRole('button', { name: 'Просмотрено', exact: true }).click()
+          await page.getByText('Ещё один вопрос', { exact: false }).waitFor()
+          assert.equal(reviewed, '2026-11-23T13:00:00+03:00')
+        } finally { await page.context().close() }
+      })
+
       await suite.test('лента доступна без проверки рекорда, комментарий повторяется с прежним ID', async () => {
         const records = hold()
         const requested = hold()

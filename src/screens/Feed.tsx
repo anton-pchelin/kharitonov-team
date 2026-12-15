@@ -10,7 +10,7 @@ import { cardioSummary } from '../lib/cardio'
 import { exerciseKey } from '../lib/progress'
 
 type W = Workout & { reviewed_at: string | null; profiles: { name: string } | null }
-type Event = { w: W; kind: 'done' | 'self' | 'missed'; comments: Comment[]; videos: number; needsReply: boolean }
+type Event = { w: W; kind: 'done' | 'self' | 'missed' | 'question'; comments: Comment[]; videos: number; needsReply: boolean }
 
 const initials = (name: string) => name.split(/\s+/).map((s) => s[0]).join('').slice(0, 2).toUpperCase() || '?'
 
@@ -55,12 +55,13 @@ export function Feed({ me }: { me: { id: string; name: string } }) {
       const next = ws.flatMap((w): Event[] => {
         const wc = byWorkout.get(w.id) ?? []
         const hasResults = w.workout_items?.some((i) => withResults.has(i.id))
-        const athleteWrote = wc.some((x) => x.author_id === w.athlete_id)
-        const kind = w.self ? 'self' : w.completed_at || hasResults ? 'done' : w.published && w.date < daysToday ? 'missed' : null
+        const unread = wc.some((x) => x.author_id === w.athlete_id &&
+          (!w.reviewed_at || Date.parse(x.created_at) > Date.parse(w.reviewed_at)))
+        const kind = w.self ? 'self' : w.completed_at || hasResults ? 'done' : w.published && w.date < daysToday ? 'missed' : unread ? 'question' : null
         if (!kind) return []
         return [{
           w, kind, comments: wc, videos: wc.filter((x) => x.video_path || x.video_deleted).length,
-          needsReply: kind !== 'missed' && athleteWrote && !w.reviewed_at,
+          needsReply: unread,
         }]
       })
       setResults(res)
@@ -84,9 +85,18 @@ export function Feed({ me }: { me: { id: string; name: string } }) {
     return () => { request.current++ }
   }, [load])
 
-  const markReviewed = async (workoutId: string) => {
-    const { error } = await supabase.from('workouts').update({ reviewed_at: new Date().toISOString() }).eq('id', workoutId)
-    if (error) recordFailure('Лента', 'Сохранение', error)
+  const markReviewed = async ({ w, comments, needsReply }: Event) => {
+    // Учитываем только сообщения, показанные тренеру. Новый вопрос мог прийти, пока он писал ответ.
+    const last = comments.findLast((c) => c.author_id === w.athlete_id)
+    if (needsReply && last) {
+      const { error } = await supabase.from('workouts').update({ reviewed_at: last.created_at }).eq('id', w.id)
+        .or(`reviewed_at.is.null,reviewed_at.lt.${last.created_at}`)
+      if (error) {
+        recordFailure('Лента', 'Сохранение', error)
+        setFailure({ cause: error })
+        return
+      }
+    }
     load()
   }
 
@@ -137,10 +147,10 @@ export function Feed({ me }: { me: { id: string; name: string } }) {
                   me={me.id} names={{ [me.id]: me.name, [e.w.athlete_id]: name }} editable={false}
                   onComment={async (itemId, text, id) => {
                     await sendCoachComment(e.w.id, itemId, text, id)
-                    void markReviewed(e.w.id)
+                    void markReviewed(e)
                   }} />
                 {e.needsReply && (
-                  <button className="btn secondary" onClick={() => markReviewed(e.w.id)}>Просмотрено</button>
+                  <button className="btn secondary" onClick={() => markReviewed(e)}>Просмотрено</button>
                 )}
                 <a className="link-btn" href={`#/plan/${e.w.athlete_id}/${e.w.date}`}>Открыть неделю атлета</a>
               </>
