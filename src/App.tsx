@@ -152,7 +152,15 @@ export function App() {
     if (error) alert('Не сохранилось: ' + error.message)
   }
 
-  if (!profile.name) return <MyProfile profile={profile} onSave={update} first />
+  // Анкета и первый вход требуют подтверждения записи до перехода на следующий экран.
+  const saveProfile = async (patch: Partial<Profile>) => {
+    const { data, error } = await withDeadline(async (signal) => supabase.from('profiles')
+      .update(patch).eq('id', profile.id).select('id').abortSignal(signal).single())
+    if (error || data?.id !== profile.id) throw error ?? new Error('Сохранение не подтверждено')
+    setProfile((current) => current?.id === profile.id ? { ...current, ...patch } : current)
+  }
+
+  if (!profile.name) return <MyProfile profile={profile} onSave={saveProfile} first />
 
   const hasCoach = !!access
   const realCoach = profile.role === 'coach'
@@ -241,7 +249,7 @@ export function App() {
           : <p className="center muted">У вас пока нет тренера</p>)}
         {tab === 'progress' && (isCoach ? route[1] && <Progress athleteId={route[1]} title="Прогресс атлета" /> : <Progress athleteId={profile.id} />)}
         {tab === 'programs' && isCoach && <Programs id={route[1]} coachId={profile.id} />}
-        {tab === 'profile' && <MyProfile profile={shown} onSave={update} />}
+        {tab === 'profile' && <MyProfile profile={shown} onSave={saveProfile} />}
         {tab === 'exercises' && <Exercises canEdit={isCoach} />}
         {tab === 'settings' && <Settings profile={shown} onChange={update} onSwitchView={canSwitch ? switchView : undefined} />}
       </main>
