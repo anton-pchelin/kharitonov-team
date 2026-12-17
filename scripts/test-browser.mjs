@@ -55,19 +55,25 @@ after(async () => {
   if (dir) await rm(dir, { recursive: true, force: true })
 })
 
-async function visit(browser, hash, respond = () => undefined, athleteView = false, serviceWorkers = 'block') {
+function sessionFor(id) {
+  const enc = (data) => Buffer.from(JSON.stringify(data)).toString('base64url')
+  const expires_in = 7200
+  const expires_at = Math.floor(Date.now() / 1000) + expires_in
+  return {
+    access_token: enc({ alg: 'HS256', typ: 'JWT' }) + '.' + enc({ sub: id, exp: expires_at }) + '.c2ln',
+    refresh_token: 'local-refresh', expires_at, expires_in, token_type: 'bearer',
+    user: { id, aud: 'authenticated', role: 'authenticated', app_metadata: {}, user_metadata: {} },
+  }
+}
+
+async function visit(browser, hash, respond = () => undefined, athleteView = false,
+  { serviceWorkers = 'block', session = sessionFor(coach) } = {}) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers })
   page.setDefaultTimeout(5000)
-  await page.addInitScript(({ coach, athleteView }) => {
+  await page.addInitScript(({ session, athleteView }) => {
     if (athleteView) localStorage.setItem('viewAs', 'athlete')
-    const enc = (data) => btoa(JSON.stringify(data)).replace(/=+$/, '')
-    const expires_at = Math.floor(Date.now() / 1000) + 7200
-    localStorage.setItem('sb-127-auth-token', JSON.stringify({
-      access_token: enc({ alg: 'HS256', typ: 'JWT' }) + '.' + enc({ sub: coach, exp: expires_at }) + '.c2ln',
-      refresh_token: 'local-refresh', expires_at,
-      user: { id: coach, aud: 'authenticated', role: 'authenticated', app_metadata: {}, user_metadata: {} },
-    }))
-  }, { coach, athleteView })
+    if (session) localStorage.setItem('sb-127-auth-token', JSON.stringify(session))
+  }, { session, athleteView })
   await page.route('**/mock/**', async (route) => {
     const req = route.request()
     const url = new URL(req.url())
@@ -90,6 +96,42 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
   test(name, { timeout: 80_000 }, async (suite) => {
     const browser = await engine.launch()
     try {
+      for (const signedIn of [true, false]) {
+        await suite.test('приглашение открывает тренировки ' + (signedIn ? 'при активной сессии' : 'после входа через Telegram'), async () => {
+          const token = '00000000-0000-4000-8000-000000000004'
+          const accepted = []
+          const page = await visit(browser, '#/invite/' + token, (endpoint, _, req) => {
+            if (endpoint === '/mock/functions/v1/telegram') {
+              const { action, code } = req.postDataJSON()
+              if (action === 'start') return { json: { bot: 'test_bot', code: 'local-code' } }
+              if (action === 'check' && code === 'local-code') return { json: { status: 'ok', token_hash: 'local-hash' } }
+            }
+            if (endpoint === 'verify') return { json: sessionFor(a) }
+            if (endpoint === 'rpc/accept_invite') {
+              accepted.push(req.postDataJSON().p_token)
+              return { json: 'ok' }
+            }
+            if (endpoint === 'profiles') return { json: { ...mockReply('profiles'), id: a, role: 'athlete', name: 'Атлет' } }
+            if (endpoint === 'rpc/my_access') return { json: { coach_id: coach, until: null } }
+            if (endpoint === 'rpc/my_coach_id') return { json: coach }
+          }, false, { session: signedIn ? sessionFor(a) : null })
+          try {
+            if (!signedIn) {
+              await page.evaluate(() => { window.open = () => null })
+              await page.getByRole('button', { name: 'Войти через Telegram' }).click()
+            }
+            await page.getByText('Отдых — тренировок на этот день нет.').waitFor()
+            assert.equal(new URL(page.url()).hash, '#/')
+            assert.deepEqual(accepted, [token])
+            assert.equal(await page.evaluate(() => localStorage.getItem('inviteToken')), null)
+            assert.deepEqual(await page.pageErrors(), [])
+            await page.reload()
+            await page.getByText('Отдых — тренировок на этот день нет.').waitFor()
+            assert.deepEqual(accepted, [token])
+          } finally { await page.context().close() }
+        })
+      }
+
       await suite.test('ошибка профиля и повтор без входа', async () => {
         let profiles = 0
         const page = await visit(browser, '#/feed', (endpoint) => endpoint === 'profiles' && ++profiles === 1 ? failure : undefined)
@@ -997,7 +1039,7 @@ test('установленная версия предлагает обновл�
     for (const engine of [chromium, webkit]) {
       const browser = await engine.launch()
       browsers.push(browser)
-      const page = await visit(browser, plan, undefined, false, 'allow')
+      const page = await visit(browser, plan, undefined, false, { serviceWorkers: 'allow' })
       pages.push(page)
       await openEditor(page)
       await page.getByPlaceholder('Название тренировки').fill('Черновик перед обновлением')
