@@ -14,7 +14,7 @@ import { Progress } from './screens/Progress'
 import { Programs } from './screens/Programs'
 import { Feed } from './screens/Feed'
 import { Icon, type IconName } from './lib/icons'
-import { daysBetween, fmtDM, today } from './lib/dates'
+import { daysBetween, fmtDM, iso, parseIso, today } from './lib/dates'
 import { withDeadline } from './lib/request'
 import { LoadError } from './lib/diagnostics'
 import { useAppUpdate } from './lib/appUpdate'
@@ -43,6 +43,12 @@ function useRoute(): string[] {
   return hash.replace(/^#\/?/, '').split('/')
 }
 
+// Другие ссылки тоже могут открыть вкладку «Тренировки», но не содержат даты.
+function workoutDay([screen, day]: string[]) {
+  if (screen !== 'today' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return undefined
+  return iso(parseIso(day)) === day ? day : undefined
+}
+
 export function Logo() {
   return (
     <div className="logo">
@@ -63,15 +69,20 @@ export function App() {
   const consumedInvite = useRef<string | null>(null)
   const [access, setAccess] = useState<Access>(null)
   const [inviteError, setInviteError] = useState('')
-  const [invite, setInvite] = useState(() => localStorage.getItem(INVITE_KEY))
+  const [savedInvite, setSavedInvite] = useState(() => localStorage.getItem(INVITE_KEY))
+  const urlInvite = route[0] === 'invite' ? route[1] : undefined
+  const invite = urlInvite || savedInvite
   const [asAthlete, setAsAthlete] = useState(() => localStorage.getItem(VIEW_KEY) === 'athlete')
 
-  // Ссылка-приглашение: запоминаем и принимаем после входа (или сразу, если уже вошли).
-  if (route[0] === 'invite' && route[1]) {
-    localStorage.setItem(INVITE_KEY, route[1])
-    if (invite !== route[1]) setInvite(route[1])
-    location.hash = '#/'
-  }
+  // Меняем адрес после подписки useRoute на hashchange. До входа сохраняем приглашение на случай перезагрузки.
+  useEffect(() => {
+    if (!urlInvite) return
+    if (urlInvite !== consumedInvite.current) {
+      localStorage.setItem(INVITE_KEY, urlInvite)
+      setSavedInvite(urlInvite)
+    }
+    location.replace('#/')
+  }, [urlInvite])
 
   useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event, s) => {
@@ -79,7 +90,8 @@ export function App() {
         setSession(null)
         setProfile(null)
         setFailure(null)
-        setInvite(localStorage.getItem(INVITE_KEY))
+        consumedInvite.current = null
+        setSavedInvite(localStorage.getItem(INVITE_KEY))
         setAuthUser(null)
       }
       if (event === 'SIGNED_IN') setAuthUser(s?.user.id ?? null)
@@ -245,7 +257,7 @@ export function App() {
         {tab === 'athletes' && <Athletes />}
         {tab === 'athlete' && isCoach && <AthleteCard id={route[1]} />}
         {tab === 'plan' && isCoach && <Plan athleteId={route[1]} week={route[2]} open={route[3]} me={shown} />}
-        {tab === 'today' && !isCoach && (hasCoach ? <Today profile={profile} date={route[1]} />
+        {tab === 'today' && !isCoach && (hasCoach ? <Today profile={profile} date={workoutDay(route)} />
           : <p className="center muted">У вас пока нет тренера</p>)}
         {tab === 'progress' && (isCoach ? route[1] && <Progress athleteId={route[1]} title="Прогресс атлета" /> : <Progress athleteId={profile.id} />)}
         {tab === 'programs' && isCoach && <Programs id={route[1]} coachId={profile.id} />}
