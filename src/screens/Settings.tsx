@@ -5,6 +5,7 @@ import { InstallHint } from './InstallHint'
 import { buildVersion, DiagnosticButton } from '../lib/diagnostics'
 import { Icon, type IconName } from '../lib/icons'
 import { readTimerSettings, saveTimerSettings, type TimerSettings } from '../lib/timer'
+import { DEFAULT_PLATES, platePickerEnabled, setPlatePickerEnabled } from '../lib/plates'
 
 type Section = [key: string, title: string, icon: IconName, body: ReactNode]
 
@@ -95,7 +96,7 @@ export function Settings({ profile, onChange, onSwitchView }: {
         <p className="muted group-note">Сообщения приходят в Telegram. Не приходят — откройте бота <a href="https://t.me/kharitonov_team_bot" target="_blank" rel="noreferrer">@kharitonov_team_bot</a> и нажмите «Start».</p>
       </>
     )],
-    ...(!isCoach ? [['gym', 'Гриф и блины', 'dumbbell', <GymSettings key="gym" profile={profile} onChange={onChange} />] as Section] : []),
+    ...(!isCoach ? [['gym', 'Гриф и блины', 'dumbbell', <GymSettings key={profile.id} profile={profile} onChange={onChange} />] as Section] : []),
     ...(!isCoach ? [['timer', 'Таймер', 'timer', <TimerSection key="timer" />] as Section] : []),
     ...(isCoach ? [['storage', 'Хранилище', 'disk', <StorageUsage key="storage" />] as Section] : []),
     ['app', 'Приложение', 'app', <div className="group" key="app"><div className="set-line"><InstallHint /></div><Row label="Сведения о приложении" hint={'Версия ' + buildVersion}><DiagnosticButton /></Row></div>],
@@ -143,22 +144,38 @@ function StorageUsage() {
   )
 }
 
-/** Гриф и набор блинов — для калькулятора 🏋 в поле веса. */
 function GymSettings({ profile, onChange }: { profile: Profile; onChange: (p: Partial<Profile>) => Promise<void> }) {
-  const [text, setText] = useState((profile.plates ?? []).join('; ').replaceAll('.', ','))
+  const [enabled, setEnabled] = useState(() => platePickerEnabled(profile.id))
+  const [error, setError] = useState(false)
+  const [text, setText] = useState((profile.plates ?? DEFAULT_PLATES).join('; ').replaceAll('.', ','))
   return (
     <div className="group">
-      <Row label="Гриф">
-        <div className="segmented">
-          {[20, 15, 10].map((b) => <button key={b} className={profile.bar === b ? 'active' : ''} onClick={() => onChange({ bar: b })}>{b} кг</button>)}
-        </div>
-      </Row>
-      <Row label="Блины в зале" hint="через «;», например 25; 20; 10; 5; 2,5">
-        <input value={text} aria-label="Блины в зале" onChange={(e) => setText(e.target.value)} onBlur={() => {
-          const plates = text.split(';').map((s) => Number(s.trim().replace(',', '.'))).filter((n) => n > 0 && n <= 50)
-          if (plates.length) onChange({ plates })
+      <label className="set-line switch-line">
+        <span className="set-label">Подбор блинов<small className="muted">Показывать кнопку рядом с весом на этом устройстве</small></span>
+        <input type="checkbox" className="toggle" aria-label="Подбор блинов" checked={enabled} onChange={(e) => {
+          const next = e.target.checked
+          try {
+            setPlatePickerEnabled(profile.id, next)
+            setEnabled(next)
+            setError(false)
+          } catch { setError(true) }
         }} />
-      </Row>
+      </label>
+      {error && <p className="error" role="alert">Не удалось сохранить выбор. Проверьте доступ к хранилищу устройства.</p>}
+      {enabled && <>
+        <Row label="Вес грифа">
+          <div className="segmented">
+            {[20, 15, 10].map((b) => <button key={b} className={(profile.bar ?? 20) === b ? 'active' : ''} aria-pressed={(profile.bar ?? 20) === b}
+              onClick={() => onChange({ bar: b })}>{b} кг</button>)}
+          </div>
+        </Row>
+        <Row label="Блины в зале, кг" hint="Разделяйте значения точкой с запятой">
+          <input value={text} aria-label="Блины в зале" onChange={(e) => setText(e.target.value)} onBlur={() => {
+            const plates = text.split(';').map((s) => Number(s.trim().replace(',', '.'))).filter((n) => n > 0 && n <= 50)
+            if (plates.length) onChange({ plates })
+          }} />
+        </Row>
+      </>}
     </div>
   )
 }

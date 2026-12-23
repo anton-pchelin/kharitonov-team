@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mix, PALETTES, themeVars } from './theme'
 import { isVideoUrl, searchExercises, type Exercise } from './search'
 
@@ -186,10 +186,29 @@ describe('% от максимума', async () => {
 })
 
 describe('в зале', async () => {
-  const { platesFor } = await import('./lib/plates')
+  const { platesFor, platePickerEnabled, setPlatePickerEnabled } = await import('./lib/plates')
   const { timerState } = await import('./lib/timer')
   const set = [25, 20, 15, 10, 5, 2.5, 1.25]
 
+  it('подбор блинов выключен по умолчанию и включается отдельно для каждого атлета', () => {
+    const prefs = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: prefs.get.bind(prefs), setItem: prefs.set.bind(prefs), removeItem: prefs.delete.bind(prefs),
+    })
+    try {
+      expect(platePickerEnabled('a')).toBe(false)
+      setPlatePickerEnabled('a', true)
+      expect(platePickerEnabled('a')).toBe(true)
+      expect(platePickerEnabled('b')).toBe(false)
+      setPlatePickerEnabled('a', false)
+      expect(platePickerEnabled('a')).toBe(false)
+    } finally { vi.unstubAllGlobals() }
+  })
+  it('если браузер запретил хранилище, тренировка открывается без кнопки блинов', () => {
+    vi.stubGlobal('localStorage', { getItem() { throw new Error('Нет доступа') } })
+    try { expect(platePickerEnabled('a')).toBe(false) }
+    finally { vi.unstubAllGlobals() }
+  })
   it('72,5 кг на гриф 20 — «25 + 1,25» на сторону', () => {
     expect(platesFor(72.5, 20, set)).toEqual({ perSide: [25, 1.25], got: 72.5, diff: 0 })
     expect(platesFor(100, 20, set).perSide).toEqual([25, 15])

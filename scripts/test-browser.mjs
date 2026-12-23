@@ -92,6 +92,67 @@ async function openEditor(page) {
   await page.getByRole('button', { name: 'Пустая тренировка' }).click()
 }
 
+// Настоящие формы атлета, отдельная тренировочная сессия и запись только в память теста.
+async function athleteWorkout(browser, entries, history = []) {
+  const date = new Date().toLocaleDateString('sv-SE')
+  const items = entries.map(({ result, ...item }, position) => ({
+    id: 'item-' + position, position, exercise_id: null, planned_sets: 1, plan_text: '', name: 'Задание ' + position,
+    self: false, video_url: null, superset: null, block_note: '', ...item,
+  }))
+  const saved = new Map()
+  const records = []
+  for (const [i, { result }] of entries.entries()) {
+    if (result) saved.set(items[i].id + ':1', { item_id: items[i].id, set_no: 1, done: false, ...result })
+  }
+  const page = await visit(browser, '#/today/' + date, (endpoint, _, req) => {
+    if (endpoint === 'profiles') return { json: { id: a, name: 'Атлет', role: 'athlete', palette: 'Классика мягкая', theme: 'light', bar: 20 } }
+    if (endpoint === 'rpc/my_access') return { json: { coach_id: coach, until: null } }
+    if (endpoint === 'workouts') return { json: [{ ...workout('Силовая'), completed_at: null, date, workout_items: items }] }
+    if (endpoint === 'records') {
+      if (req.method() === 'POST') records.push(req.postDataJSON())
+      return { json: records }
+    }
+    if (endpoint === 'set_results') {
+      if (req.method() === 'POST') {
+        const row = req.postDataJSON()
+        saved.set(row.item_id + ':' + row.set_no, row)
+        return { status: 201 }
+      }
+      return { json: [...history, ...[...saved.values()].map((row) => ({ ...row,
+        workout_items: { ...items.find((it) => it.id === row.item_id), workouts: { date } },
+      }))] }
+    }
+  }, false, { session: sessionFor(a) })
+  return { page, saved, records }
+}
+
+async function erase(field) {
+  await field.press('End')
+  await field.press('Backspace')
+  assert.equal(await field.inputValue(), '')
+}
+
+async function checkWorkoutLayout(page, width) {
+  await page.setViewportSize({ width, height: 844 })
+  const issues = await page.locator('.task').evaluateAll((cards) => {
+    const issues = []
+    for (const card of cards) {
+      const bounds = card.getBoundingClientRect()
+      if (bounds.right > innerWidth || card.scrollWidth > card.clientWidth + 1) issues.push('карточка за краем')
+      for (const grid of card.querySelectorAll('.set-grid, .pct-ask')) {
+        if (grid.scrollWidth > grid.clientWidth + 2) issues.push('переполнение строки')
+        const controls = [...grid.querySelectorAll('input, button')].map((el) => el.getBoundingClientRect())
+        for (const [i, box] of controls.entries()) {
+          if (box.left < bounds.left || box.right > bounds.right || box.width < 32) issues.push('ширина поля')
+          if (i && (Math.abs(box.top - controls[0].top) > 2 || box.left < controls[i - 1].right)) issues.push('перенос или наложение')
+        }
+      }
+    }
+    return issues
+  })
+  assert.deepEqual(issues, [], 'Вёрстка на ширине ' + width + ' пикселей')
+}
+
 for (const [name, engine] of Object.entries({ chromium, webkit })) {
   test(name, { timeout: 80_000 }, async (suite) => {
     const browser = await engine.launch()
@@ -810,6 +871,178 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
         } finally { await page.context().close() }
       })
 
+      await suite.test('подбор блинов включается в настройках, раскрывается под подходом и не сдвигает галочку', async () => {
+        const { page, records, saved } = await athleteWorkout(browser, [
+          { result_type: 'weight_reps', planned_sets: 3, pct: 80, name: 'Тяга с остановкой выше колена + взятие на грудь + присед со штангой на груди',
+            plan_text: 'Первый подход разминочный.\nОтдыхайте между подходами и запишите рабочий вес.' },
+          { result_type: 'weight' }, { result_type: 'cardio' }, { result_type: 'check' },
+        ])
+        try {
+          const card = page.locator('.task').first()
+          const plates = page.getByRole('button', { name: 'Какие блины повесить' })
+          const toggle = page.getByRole('checkbox', { name: 'Подбор блинов' })
+          const maximum = card.getByLabel('Ваш максимум, кг')
+          await maximum.waitFor()
+          assert.equal(await plates.count(), 0)
+          await maximum.fill('1')
+          await erase(maximum)
+          assert.equal(records.length, 0)
+          await page.getByRole('link', { name: 'Настройки' }).click()
+          assert.equal(await toggle.isChecked(), false)
+          await toggle.check()
+          await page.reload()
+          assert.equal(await toggle.isChecked(), true)
+          await page.getByRole('link', { name: 'Тренировки' }).click()
+          await plates.first().waitFor()
+          assert.equal(await plates.count(), 4)
+          const first = card.locator('.set-row').first()
+          const geometry = () => first.locator('.set-grid > *').evaluateAll((els) => els.map((el) => {
+            const r = el.getBoundingClientRect()
+            return [r.x, Math.round(r.y + scrollY), r.width, r.height]
+          }))
+          for (const width of [320, 360, 375, 393, 430, 768, 1280]) {
+            await checkWorkoutLayout(page, width)
+            const title = await card.locator('.task-name').boundingBox()
+            const meta = await card.locator('.task-meta').boundingBox()
+            assert.ok(title.width > (await card.boundingBox()).width * .7 && meta.y >= title.y + title.height - 1)
+            await first.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+            const before = await geometry()
+            await plates.first().click()
+            await first.getByText(/Введите вес штанги/).waitFor()
+            assert.deepEqual(await geometry(), before)
+            await plates.first().click()
+            assert.deepEqual(await geometry(), before)
+          }
+          await checkWorkoutLayout(page, 320)
+          await maximum.fill('100')
+          await card.getByRole('button', { name: 'Сохранить' }).click()
+          await card.getByText('80% от 100 кг').waitFor()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(records[0].weight, 100)
+          const weight = first.getByLabel('кг, подход 1')
+          await weight.fill('82,5')
+          await plates.first().click()
+          await first.getByText('25 + 5 + 1,25 кг').waitFor()
+          await first.getByRole('button', { name: 'Гриф 15 кг' }).click()
+          await first.getByText('25 + 5 + 2,5 + 1,25 кг').waitFor()
+          await checkWorkoutLayout(page, 320)
+          await weight.fill('1000000000')
+          await first.getByRole('alert').waitFor()
+          assert.equal(await first.getByLabel('Подход 1 выполнен').isDisabled(), true)
+          await weight.fill('82,5')
+          await first.getByLabel('повт, подход 1').fill('3')
+          await first.getByLabel('Подход 1 выполнен').click()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(saved.get('item-0:1').weight, 82.5)
+          assert.equal(saved.get('item-0:1').reps, 3)
+          assert.equal(saved.get('item-0:1').done, true)
+          await page.getByRole('link', { name: 'Настройки' }).click()
+          await toggle.uncheck()
+          await page.getByRole('link', { name: 'Тренировки' }).click()
+          await page.reload()
+          await weight.waitFor()
+          assert.equal(await plates.count(), 0)
+          assert.equal(await weight.inputValue(), '82,5')
+          await checkWorkoutLayout(page, 320)
+        } finally { await page.context().close() }
+      })
+
+      await suite.test('атлет стирает последнюю цифру, галочка и перезагрузка не возвращают старые результаты', async () => {
+        const entries = [
+          ['weight_reps', 'повт', 'reps', { weight: 85 }], ['weight', 'кг', 'weight'], ['reps', 'повт', 'reps'],
+          ['meters', 'м', 'meters'], ['calories', 'ккал', 'calories'], ['rounds', 'кругов', 'rounds'],
+          ['time', 'Секунды', 'time_sec'], ['cardio', 'пульс', 'hr', { meters: 500, time_sec: 60 }],
+        ]
+        const { page, saved } = await athleteWorkout(browser,
+          entries.map(([result_type, , f, other]) => ({ result_type, planned_sets: 2, result: { [f]: 1, ...other } })),
+          entries.flatMap(([, , f, other], i) => [1, 2].map((set_no) => ({ item_id: 'past-' + i, set_no, [f]: 1, ...other, done: true,
+            workout_items: { name: 'Задание ' + i, exercise_id: null, workouts: { date: '2025-01-01' } } }))))
+        try {
+          const task = (i) => page.locator('.task').nth(i)
+          const field = (i, label) => task(i).getByLabel(label + ', подход 1', { exact: true })
+          for (const [i, [, label, f, other]] of entries.entries()) {
+            const input = field(i, label)
+            if (f === 'time_sec') await input.fill('1')
+            await erase(input)
+            await task(i).getByLabel('Подход 1 выполнен').click()
+            await page.getByText('✓ отправлено', { exact: true }).waitFor()
+            const row = saved.get('item-' + i + ':1')
+            assert.equal(row[f], null, f)
+            assert.equal(row.done, true)
+            for (const [k, v] of Object.entries(other ?? {})) assert.equal(row[k], v)
+          }
+          await erase(field(7, 'Минуты'))
+          await field(7, 'Минуты').press('Enter')
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(saved.get('item-7:1').time_sec, null)
+          assert.equal(saved.get('item-7:1').meters, 500)
+          const suggested = task(2).getByLabel('повт, подход 2')
+          assert.equal(await suggested.getAttribute('placeholder'), '≈ 1')
+          await suggested.press('Backspace')
+          await task(2).getByLabel('Подход 2 выполнен').click()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(saved.get('item-2:2').reps, null)
+          await page.reload()
+          for (const [i, [, label]] of entries.entries()) {
+            assert.equal(await field(i, label).inputValue(), '')
+            assert.equal(await field(i, label).getAttribute('placeholder'), '—')
+          }
+          const check = task(0).getByLabel('Подход 1 выполнен')
+          await check.click()
+          await check.click()
+          await page.getByText('✓ отправлено', { exact: true }).waitFor()
+          assert.equal(saved.get('item-0:1').reps, null)
+          assert.equal(saved.get('item-0:1').weight, 85)
+        } finally { await page.context().close() }
+      })
+
+      await suite.test('подходы, раунды, рекорды и замеры позволяют стереть единицу и набрать новое число', async () => {
+        const { page } = await athleteWorkout(browser, [{ result_type: 'check' }])
+        try {
+          for (const complex of [false, true]) {
+            await page.getByRole('button', { name: complex ? '+ комплекс' : '+ моё упражнение', exact: true }).click()
+            await page.getByLabel(complex ? 'Описание задания' : 'Название упражнения', { exact: true }).fill('Подъём')
+            const field = page.getByLabel(complex ? 'Раундов' : 'Подходов', { exact: true })
+            const add = page.getByRole('button', { name: complex ? 'Добавить' : 'Только в тренировку', exact: true })
+            await field.fill('1')
+            await erase(field)
+            await field.blur()
+            assert.equal(await field.inputValue(), '')
+            assert.equal(await add.isDisabled(), true)
+            await field.fill(complex ? '101' : '51')
+            assert.equal(await add.isDisabled(), true)
+            await field.fill('12')
+            assert.equal(await field.inputValue(), '12')
+            assert.equal(await add.isEnabled(), true)
+            await page.getByRole('button', { name: 'Отмена', exact: true }).click()
+          }
+          await page.getByRole('button', { name: 'Свободный таймер' }).click()
+          const timer = page.getByLabel('Таймер', { exact: true })
+          await timer.selectOption('tabata')
+          for (const label of ['Раундов', 'Блоков', 'Работа · секунды', 'Отдых · секунды', 'Подготовка · секунды']) {
+            const field = page.getByLabel(label, { exact: true })
+            await field.fill('1')
+            await erase(field)
+            await field.fill('12')
+            assert.equal(await field.inputValue(), '12')
+          }
+          await page.getByRole('button', { name: 'Отмена', exact: true }).click()
+          await page.getByRole('link', { name: 'Прогресс', exact: true }).click()
+          await page.setViewportSize({ width: 320, height: 700 })
+          for (const name of ['Рекорды', 'Замеры']) {
+            await page.getByRole('button', { name, exact: true }).click()
+            assert.ok((await page.getByLabel('Дата', { exact: true }).boundingBox()).width >= 170)
+            for (const label of name === 'Рекорды' ? ['Вес, кг', 'Повторы'] : ['Значение, кг']) {
+              const field = page.getByLabel(label, { exact: true })
+              await field.fill('1')
+              await erase(field)
+              await field.fill('12')
+              assert.equal(await field.inputValue(), '12')
+            }
+          }
+        } finally { await page.context().close() }
+      })
+
       await suite.test('свой таймер на плане тренера не меняет задание, раунды и первый результат', async () => {
         const date = new Date().toLocaleDateString('sv-SE')
         const hold = { id: 'hold', name: 'Планка', position: 0, exercise_id: 'static', result_type: 'time',
@@ -834,7 +1067,7 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
           const dialog = page.getByRole('dialog')
           const plank = card(hold.name)
           const rounds = card(circuit.name)
-          await click(plank, '+ Мой таймер')
+          await click(plank, 'Мой таймер')
           await page.context().setOffline(true)
           await plank.getByLabel('Подготовка · секунды').fill('0')
           await click(plank, 'Сохранить таймер')
@@ -859,7 +1092,7 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
           assert.equal(saved[1].set_no, 3)
           assert.ok(saved[1].time_sec >= 7 && saved[1].time_sec < 12)
           assert.equal(await plank.getByLabel('Секунды, подход 1').inputValue(), '40')
-          await click(rounds, '+ Мой таймер')
+          await click(rounds, 'Мой таймер')
           await rounds.getByLabel('Раундов', { exact: true }).fill('2')
           await rounds.getByLabel('Работа · секунды').fill('1')
           await rounds.getByLabel('Отдых · секунды', { exact: true }).fill('0')
@@ -1110,7 +1343,8 @@ test('подсказка веса и повторов берёт лучший 1�
       await weight(3).fill('90')
       assert.equal(await reps(3).getAttribute('placeholder'), '≈ 9')
       await weight(3).fill('120')
-      assert.equal(await reps(3).getAttribute('placeholder'), 'повт')
+      assert.equal(await reps(3).getAttribute('placeholder'), '—')
+      await page.getByText('Повторы', { exact: true }).waitFor()
       const posted = page.waitForRequest((req) => req.url().includes('/set_results') && req.method() === 'POST' &&
         req.postDataJSON().set_no === 2 && req.postDataJSON().weight === 92.5)
       await page.getByRole('button', { name: 'Подход 2 выполнен', exact: true }).click()

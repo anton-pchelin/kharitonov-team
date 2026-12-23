@@ -10,6 +10,8 @@ import { PersonalTimer } from './PersonalTimer'
 import { personalTimerId } from '../lib/personalTimer'
 import { timerTarget } from '../lib/timerResult'
 import { exerciseKey, hasSetResult } from '../lib/progress'
+import { DEFAULT_PLATES, platePickerEnabled } from '../lib/plates'
+import { Icon } from '../lib/icons'
 import { TimerFields } from './TimerFields'
 import { defaultTimer, type TimerCfg } from '../lib/timer'
 import type { WorkoutItem } from '../lib/workout'
@@ -60,6 +62,7 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
   const loaded = data.loaded && ((date >= data.loaded.from && date <= data.loaded.to) || data.loaded.week === mondayOf(date))
   const failed = store.failedSets
   const editable = date >= addDays(today(), -7)  // правка своих результатов — 7 дней назад
+  const gym = platePickerEnabled(profile.id) ? { bar: profile.bar ?? 20, plates: profile.plates ?? DEFAULT_PLATES } : undefined
   const active = timer && day.flatMap((w) => w.workout_items ?? []).find((i) => i.id === timer.item.id)
   const target = active && editable && active.result_type === timer.item.result_type && exerciseKey(active) === exerciseKey(timer.item)
     ? timerTarget(active, timer.cfg, data.results) : null
@@ -105,11 +108,13 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
         }}>Убрать местную копию</button>
       </div>)}
       {store.lastError && <p className="error" role="alert">Ошибка отправки. {store.lastError} <button type="button" className="link-btn" onClick={() => store.dismissError()}>Закрыть</button></p>}
-      {(!store.lastError && !failed.length && !store.loadError || store.status !== 'synced') &&
-        <p className={'sync ' + store.status}>{STATUS[store.status]}</p>}
       {date !== today() && <button className="link-btn" onClick={() => go(today())}>← к сегодняшнему дню</button>}
 
-      <button className="btn small secondary" onClick={() => setFreeTimer('setup')}>Свободный таймер</button>
+      <div className="day-tools">
+        {(!store.lastError && !failed.length && !store.loadError || store.status !== 'synced') &&
+          <p className={'sync ' + store.status} role="status">{STATUS[store.status]}</p>}
+        <button className="link-btn" onClick={() => setFreeTimer('setup')}><Icon name="timer" />Свободный таймер</button>
+      </div>
       {!store.loadError && !day.length && <p className="muted">{loaded ? 'Отдых — тренировок на этот день нет.'
         : store.status === 'offline' ? 'Эта неделя ещё не загружена на устройство.' : 'Загрузка…'}</p>}
 
@@ -117,7 +122,7 @@ export function Today({ profile, date: routeDate }: { profile: Profile; date?: s
         <div key={w.id}>
           <WorkoutView workout={w} results={data.results} comments={data.comments} history={data.history}
             me={profile.id} names={names} editable={editable} maxes={data.records ?? []}
-            gym={{ bar: profile.bar ?? 20, plates: profile.plates ?? [25, 20, 15, 10, 5, 2.5, 1.25] }}
+            gym={gym}
             extra={(item) => {
               if (!editable) return null
               const open = (cfg: TimerCfg, personal = false) => setTimer({
@@ -236,20 +241,24 @@ function OwnItemEditor({ mode, item, hasResults = false, exercises, source, onCa
   const [name, setName] = useState(complex ? complexTitle(item?.name ?? '') : item?.name ?? '')
   const [linked, setLinked] = useState(item?.exercise_id ?? null)
   const [type, setType] = useState<ResultType>(item?.result_type ?? (complex ? 'time' : 'weight_reps'))
-  const [sets, setSets] = useState(item?.planned_sets ?? 3)
+  const [sets, setSets] = useState(String(item?.planned_sets ?? 3))
   const [plan, setPlan] = useState(item?.plan_text ?? '')
-  const [rounds, setRounds] = useState(item ? complexRounds(item.name) ?? 5 : 5)
+  const [rounds, setRounds] = useState(String(complexRounds(item?.name ?? '') ?? 5))
   const [timer, setTimer] = useState<TimerCfg | null>(item?.timer ?? null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [pending] = useState(() => new Map<string, string>())
   const timerRounds = complex && complexPerRound(type) ? complexTimerRounds(timer) : null
+  const needsCount = complex ? type !== 'rounds' && timerRounds == null : type !== 'check'
+  const count = complex ? rounds : sets
+  const limit = complex ? MAX_RESULT_ROWS : 50
+  const countInvalid = needsCount && (!/^\d+$/.test(count) || Number(count) < 1 || Number(count) > limit)
   const input = name.trim()
   const match = !complex && !hasResults && input ? exactExercise(exercises, input) : undefined
   const found = input && !linked && !complex && !hasResults ? searchExercises(exercises, input).slice(0, 6) : []
 
   const save = async (inCatalog: boolean) => {
-    if (busy || (complex ? !plan.trim() : !input)) return
+    if (busy || countInvalid || (complex ? !plan.trim() : !input)) return
     let exercise_id = linked ?? match?.id ?? null
     if (inCatalog && !exercise_id) {
       if (!navigator.onLine) { setError('Чтобы добавить упражнение в базу, нужен интернет.'); return }
@@ -267,8 +276,8 @@ function OwnItemEditor({ mode, item, hasResults = false, exercises, source, onCa
       } finally { setBusy(false) }
     }
     onSave({
-      exercise_id, name: complex ? complexName(type === 'rounds' ? null : timerRounds ?? rounds, input) : input,
-      plan_text: plan.trim(), result_type: type, planned_sets: complex || type === 'check' ? 1 : sets, timer,
+      exercise_id, name: complex ? complexName(type === 'rounds' ? null : timerRounds ?? Number(rounds), input) : input,
+      plan_text: plan.trim(), result_type: type, planned_sets: complex || type === 'check' ? 1 : Number(sets), timer,
     })
   }
 
@@ -287,23 +296,22 @@ function OwnItemEditor({ mode, item, hasResults = false, exercises, source, onCa
           setName(e.name)
           setLinked(e.id)
           if (e.default_result_type) setType(e.default_result_type)
-          if (e.default_result_type === 'cardio') setSets(1)
+          if (e.default_result_type === 'cardio') setSets('1')
         }}>{e.name}</button>
       ))}</div>}
     </>}
     <textarea autoFocus={complex} rows={3} aria-label="Описание задания" placeholder={complex ? 'Что делать в комплексе' : 'Описание: 3×10, резина синяя'}
       value={plan} disabled={busy} onChange={(e) => setPlan(e.target.value)} />
-    <div className="row">
+    <div className="row own-result">
       <select value={type} disabled={busy || hasResults} onChange={(e) => setType(e.target.value as ResultType)} aria-label="Тип результата">
         {(complex ? COMPLEX_RESULTS : RESULT_TYPES).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
       </select>
-      {(complex ? type !== 'rounds' && timerRounds == null : type !== 'check') && <label>{complex ? 'Раундов' : 'Подходов'}
-        <input type="number" inputMode="numeric" min={1} max={complex ? MAX_RESULT_ROWS : 50} disabled={busy}
-          value={complex ? rounds : sets} onChange={(e) => (complex ? setRounds : setSets)(
-            Math.min(complex ? MAX_RESULT_ROWS : 50, Math.max(1, Math.round(Number(e.target.value)) || 1))
-          )} />
+      {needsCount && <label>{complex ? 'Раундов' : 'Подходов'}
+        <input type="number" inputMode="numeric" min={1} max={limit} disabled={busy} aria-invalid={countInvalid}
+          value={count} onChange={(e) => (complex ? setRounds : setSets)(e.target.value)} />
       </label>}
     </div>
+    {countInvalid && <small className="count-hint">Укажите число {complex ? 'раундов' : 'подходов'} от 1 до {limit}.</small>}
     {hasResults && <small className="muted">Подходы сохранятся. Тип результата для записанных подходов зафиксирован.</small>}
     <fieldset disabled={busy} className="workout-fields">
       <TimerFields cfg={timer} onChange={setTimer} />
@@ -311,9 +319,9 @@ function OwnItemEditor({ mode, item, hasResults = false, exercises, source, onCa
     {timerRounds != null && <small className="muted">Раундов для записи: {Math.min(timerRounds, MAX_RESULT_ROWS)}{timerRounds > MAX_RESULT_ROWS && ` из ${timerRounds}`}</small>}
     {error && <p role="alert" className="error">{error}</p>}
     <div className="row">
-      {!complex && !linked && !match && !hasResults && <button type="button" className="btn" disabled={busy || !input}
+      {!complex && !linked && !match && !hasResults && <button type="button" className="btn" disabled={busy || countInvalid || !input}
         onClick={() => save(true)}>{busy ? 'Добавляю в базу…' : 'В базу и в тренировку'}</button>}
-      <button type="button" className="btn secondary" disabled={busy || (complex ? !plan.trim() : !input)} onClick={() => save(false)}>
+      <button type="button" className="btn secondary" disabled={busy || countInvalid || (complex ? !plan.trim() : !input)} onClick={() => save(false)}>
         {item ? 'Сохранить' : !complex && !linked && !match ? 'Только в тренировку' : 'Добавить'}
       </button>
       <button type="button" className="btn secondary" disabled={busy} onClick={onClose}>Отмена</button>

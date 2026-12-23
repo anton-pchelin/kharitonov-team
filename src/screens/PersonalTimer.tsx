@@ -3,6 +3,7 @@ import { readPersonalTimer, savePersonalTimer } from '../lib/personalTimer'
 import { defaultTimer, timerLabel, type TimerCfg } from '../lib/timer'
 import type { WorkoutItem } from '../lib/workout'
 import { TimerFields } from './TimerFields'
+import { Icon } from '../lib/icons'
 
 /** Личная настройка для задания тренера. В план и очередь синхронизации не попадает. */
 export function PersonalTimer({ athleteId, item, onOpen }: {
@@ -46,8 +47,8 @@ export function PersonalTimer({ athleteId, item, onOpen }: {
       <div className="personal-timer-actions row-wrap">
         {planned && <button type="button" className="btn small" onClick={() => onOpen(planned, false)}>▶ Таймер</button>}
         {mine && <button type="button" className="btn small" onClick={() => onOpen(mine, true)}>▶ Мой таймер</button>}
-        <button type="button" className={mine ? 'link-btn' : 'btn small secondary'} onClick={edit}>
-          {mine ? 'Изменить таймер' : '+ Мой таймер'}
+        <button type="button" className={mine ? 'link-btn' : 'btn small timer-add'} onClick={edit}>
+          {mine ? 'Изменить таймер' : <><Icon name="timer" />Мой таймер</>}
         </button>
       </div>
       {mine && <small className="personal-timer-label muted">{planned && 'Мой таймер · '}{timerLabel(mine)}</small>}

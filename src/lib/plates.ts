@@ -1,3 +1,17 @@
+export const DEFAULT_PLATES = [25, 20, 15, 10, 5, 2.5, 1.25]
+const preferenceKey = (athleteId: string) => 'plate-picker:v1:' + athleteId
+
+/** Видимость кнопки на этом устройстве. Гриф и набор блинов остаются в профиле. */
+export function platePickerEnabled(athleteId: string) {
+  try { return localStorage.getItem(preferenceKey(athleteId)) === '1' }
+  catch { return false }
+}
+
+export function setPlatePickerEnabled(athleteId: string, enabled: boolean) {
+  if (enabled) localStorage.setItem(preferenceKey(athleteId), '1')
+  else localStorage.removeItem(preferenceKey(athleteId))
+}
+
 /**
  * Какие блины повесить на каждую сторону, чтобы на грифе был нужный вес.
  * Не собирается точно — ближайший меньший вес и разница. Блинов каждого вида сколько угодно (парами).
