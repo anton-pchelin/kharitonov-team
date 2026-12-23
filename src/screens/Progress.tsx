@@ -192,17 +192,21 @@ function Records({ sets, lowerBetter, athleteId }: { sets: SetRow[]; lowerBetter
       })}
       <h3>Рекорды вручную</h3>
       {manual.map((m) => (
-        <div key={m.id} className="card row-between">
-          <span><b>{m.name}</b> {m.weight != null && `${fmtNum(m.weight)} кг`}{m.reps != null && ` × ${m.reps}`} <span className="muted">{fmtShort(m.date)} {m.note}</span></span>
+        <div key={m.id} className="card manual-record">
+          <div>
+            <b>{m.name}</b>
+            <div>{m.weight != null && `${fmtNum(m.weight)} кг`}{m.reps != null && (m.weight != null ? ` × ${m.reps}` : `${m.reps} повт.`)}</div>
+            <small className="muted">{fmtShort(m.date)} {m.note}</small>
+          </div>
           <button className="link-btn" onClick={() => remove(m.id)} aria-label="Удалить рекорд">✕</button>
         </div>
       ))}
-      <form className="card" onSubmit={add}>
-        <input required placeholder="Упражнение (например, становая на соревнованиях)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+      <form className="card progress-form" onSubmit={add}>
+        <input required aria-label="Упражнение" placeholder="Название упражнения" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
         <div className="row">
-          <input inputMode="decimal" placeholder="кг" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} />
-          <input inputMode="numeric" placeholder="повторы" value={form.reps} onChange={(e) => setForm({ ...form, reps: e.target.value })} />
-          <input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} />
+          <label>Вес, кг<input inputMode="decimal" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} /></label>
+          <label>Повторы<input inputMode="numeric" value={form.reps} onChange={(e) => setForm({ ...form, reps: e.target.value })} /></label>
+          <label>Дата<input type="date" required value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></label>
         </div>
         <input placeholder="Заметка" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
         <button className="btn">Добавить рекорд</button>
@@ -236,7 +240,7 @@ function Measurements({ athleteId }: { athleteId: string }) {
   const shown = list.filter((m) => m.kind === kind)
   return (
     <>
-      <form className="card" onSubmit={add}>
+      <form className="card progress-form" onSubmit={add}>
         <div className="row">
           <select value={kind} onChange={(e) => setKind(e.target.value)} aria-label="Замер">
             {kinds.map((k) => <option key={k}>{k}</option>)}
@@ -245,8 +249,8 @@ function Measurements({ athleteId }: { athleteId: string }) {
           {kind === 'своё' && <input placeholder="Название" value={custom} onChange={(e) => setCustom(e.target.value)} />}
         </div>
         <div className="row">
-          <input required inputMode="decimal" placeholder={kind === 'Вес' ? 'кг' : 'см'} value={value} onChange={(e) => setValue(e.target.value)} />
-          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+          <label>Значение, {kind === 'Вес' ? 'кг' : 'см'}<input required inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} /></label>
+          <label>Дата<input type="date" required value={date} onChange={(e) => setDate(e.target.value)} /></label>
         </div>
         <button className="btn">Записать</button>
       </form>
