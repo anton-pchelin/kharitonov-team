@@ -140,7 +140,7 @@ async function checkWorkoutLayout(page, width) {
       const bounds = card.getBoundingClientRect()
       if (bounds.right > innerWidth || card.scrollWidth > card.clientWidth + 1) issues.push('карточка за краем')
       for (const grid of card.querySelectorAll('.set-grid, .pct-ask')) {
-        if (grid.scrollWidth > grid.clientWidth + 2) issues.push('переполнение строки')
+        if (grid.scrollWidth > grid.clientWidth + 2) issues.push(`переполнение ${grid.className} на ${grid.scrollWidth - grid.clientWidth} пикселей`)
         const controls = [...grid.querySelectorAll('input, button')].map((el) => el.getBoundingClientRect())
         for (const [i, box] of controls.entries()) {
           if (box.left < bounds.left || box.right > bounds.right || box.width < 32) issues.push('ширина поля')

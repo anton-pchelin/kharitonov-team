@@ -189,6 +189,7 @@ main:has(.week) { max-width: 1200px; }
   --cell: minmax(0, 1fr);
   --fields: var(--cell);
   --tick: 44px;
+  --done-column: max(var(--tick), 3.35rem);
   --gutter: 8px;
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
   font-variant-numeric: tabular-nums;
@@ -198,9 +199,9 @@ main:has(.week) { max-width: 1200px; }
 .result-weight_reps.with-plates { --fields: minmax(0, 1.12fr) var(--tick) var(--cell); }
 .result-cardio { --fields: minmax(0, 2fr) minmax(0, 1.2fr) var(--cell); }
 /* Одинаковая сетка для подписей и всех подходов. Раскрывающиеся панели всегда ниже сетки. */
-.set-grid { display: grid; grid-template-columns: 24px var(--fields) var(--tick); gap: var(--gutter); text-align: center; align-items: center; }
+.set-grid { display: grid; grid-template-columns: 24px var(--fields) var(--done-column); gap: var(--gutter); text-align: center; align-items: center; }
 .set-head { color: var(--subtext); font-size: .79rem; font-weight: 600; }
-.set-head > :last-child { justify-self: center; white-space: nowrap; }
+.set-grid > :last-child { justify-self: center; white-space: nowrap; }
 .set-row { min-width: 0; }
 .set-no { font-size: .9rem; color: var(--subtext); font-weight: 650; }
 .set-grid input {
@@ -226,8 +227,8 @@ main:has(.week) { max-width: 1200px; }
 .task button:active:not(:disabled), .day-tools button:active { opacity: .7; }
 @container (max-width: 355px) {
   .task { padding-inline: 10px; }
-  .result-table { --gutter: 5px; }
-  .set-grid { grid-template-columns: 21px var(--fields) var(--tick); }
+  .result-table { --gutter: 5px; --done-column: max(var(--tick), 3.1rem); }
+  .set-grid { grid-template-columns: 21px var(--fields) var(--done-column); }
   .set-head { font-size: .74rem; }
   .set-grid input { padding-inline: 1px; font-size: 16px; }
   .result-cardio { --gutter: 3px; }
